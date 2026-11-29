@@ -102,6 +102,18 @@ between objects.
 Use Manual for more room, for example to keep parts away from an edge where first layer
 adhesion is poor.
 
+### Tops
+
+| Setting | Effect |
+|---|---|
+| Give small tops company | **All plates, regroup by height**: after grouping by height, the tallest part of a plate is moved or swapped to another plate when that lowers the estimated print time. A part whose top layers print alone is slowed down for the minimum layer time, and small tops can still droop or blob from the heat. |
+| Large flat tops at the outside | Parts with 1000 mm² or more of flat upward surface (tops and steps) are placed last: away from the tall parts (Compact), in the outer rows (Rows) or the outer cells (Grid). The nozzle then spends its long passes over large tops away from the tall, thin parts. |
+
+In every plate mode, the result lists the parts whose top layers print alone and are slowed
+for cooling, with the height range, for example "Plate 2: Pipe 94, 86.2 to 94.0 mm (38
+layers)". With **Current plate only** or **All plates, objects stay on their plate**, move
+one of them to a plate with a part of similar height, or regroup.
+
 ### Align to Y Axis
 
 | Setting | Effect |
@@ -192,7 +204,7 @@ python arrange_by_height.py project.3mf
 ```
 
 ```bash
-python arrange_by_height.py project.3mf -o out.3mf --spacing 5 --layout rows --edge-margin 8 --plates current --plate 2 --align-y on --adaptive 0.35 --smooth 5 --each-separately
+python arrange_by_height.py project.3mf -o out.3mf --spacing 5 --layout rows --edge-margin 8 --plates current --plate 2 --align-y on --adaptive 0.35 --smooth 5 --each-separately --no-tops-company
 ```
 
 From the command line the plugin reads the object geometry from the 3MF, which is slower for

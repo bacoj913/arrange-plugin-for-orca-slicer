@@ -833,6 +833,87 @@ class OpenTest(unittest.TestCase):
         self.assertTrue(os.path.isabs(abh.host_executable()))
 
 
+class TopsTest(Base):
+    CONFIG = {"layer_height": "0.2", "initial_layer_print_height": "0.2",
+              "min_layer_height": ["0.08"], "max_layer_height": ["0.28"],
+              "nozzle_diameter": ["0.4"], "slow_down_layer_time": ["8"]}
+
+    def test_flat_top_area(self):
+        box = LayerHeightTest.mesh(self, "box", 40, 30, 10)
+        self.assertAlmostEqual(abh.flat_top_area(box, 0.0), 1200, places=6)
+        pyramid = LayerHeightTest.mesh(self, "pyramid", 40, 40, 20)
+        self.assertEqual(abh.flat_top_area(pyramid, 0.0), 0.0)
+        rims = tube_triangles(20, 2, 30)
+        self.assertAlmostEqual(abh.flat_top_area(rims, 0.0), 400 - 256, places=6)
+
+    def test_large_top_outside(self):
+        objects = ([(10, 10, 60, [translate(20 + 15 * i, 20)]) for i in range(2)]
+                   + [(40, 40, 30, [translate(100, 100)])]
+                   + [(15, 15, 10 + i, [translate(20 + 20 * i, 150)]) for i in range(5)])
+        center = (100, 100)
+
+        def dist(it):
+            return math.hypot((it.bbox[0] + it.bbox[3]) / 2 - center[0],
+                              (it.bbox[1] + it.bbox[4]) / 2 - center[1])
+
+        def from_tall(project):
+            wide = [it for it in project.items if it.width > 30][0]
+            tall = [it for it in project.items if it.height > 50]
+            wx, wy = (wide.bbox[0] + wide.bbox[3]) / 2, (wide.bbox[1] + wide.bbox[4]) / 2
+            return min(math.hypot((it.bbox[0] + it.bbox[3]) / 2 - wx,
+                                  (it.bbox[1] + it.bbox[4]) / 2 - wy) for it in tall), dist(wide)
+
+        near, inside = from_tall(self.run_arrange(objects, {"spacing": "3",
+                                                            "tops_outside": False})[1])
+        _, project, _ = self.run_arrange(objects, {"spacing": "3", "tops_outside": True})
+        self.assert_valid(project, 3)
+        far, outside = from_tall(project)
+        self.assertGreater(far, near + 5)
+        self.assertGreater(outside, inside)
+
+    def test_lonely_report(self):
+        objects = [(16, 16, 40, [translate(50, 50)], "pyramid"),
+                   (30, 30, 5, [translate(120, 120)])]
+        summary, _, _ = self.run_arrange(objects, config=self.CONFIG)
+        lonely = summary["estimate"]["lonely"]
+        self.assertEqual([e["name"] for e in lonely], ["Part 1"])
+        self.assertGreater(lonely[0]["layers"], 100)
+        self.assertLess(lonely[0]["z0"], 6)
+        self.assertAlmostEqual(lonely[0]["z1"], 40, places=1)
+        self.assertIn("Plate 1: Part 1", abh.lonely_text(lonely))
+
+    def test_improve_company(self):
+        class Part:
+            def __init__(self, index, height):
+                self.index, self.height = index, height
+
+        def cost(group):
+            heights = sorted((p.height for p in group), reverse=True)
+            lonely = set()
+            seconds = sum(heights)
+            if len(heights) == 1 or heights[0] - heights[1] > 10:
+                tallest = max(group, key=lambda p: p.height)
+                lonely.add(id(tallest))
+                seconds += 100
+            return seconds, lonely
+
+        def fits(plate, group):
+            return len(group) <= 2
+
+        a, b, c, d = Part(0, 90), Part(1, 30), Part(2, 85), Part(3, 25)
+        plates = [[a, b], [c, d]]
+        abh.improve_company(plates, fits, cost)
+        self.assertEqual(sorted(sorted(p.height for p in g) for g in plates),
+                         [[25, 30], [85, 90]])
+
+    def test_regroup_keeps_working(self):
+        objects = [(90, 90, 10 + 15 * i, [translate(50, 50)]) for i in range(6)]
+        summary, project, _ = self.run_arrange(objects, {"plates": "regroup", "spacing": "5"},
+                                               config=self.CONFIG)
+        self.assertEqual(summary["plates"], 2)
+        self.assert_valid(project, 5)
+
+
 class FakeOrca:
     """The parts of OrcaSlicer's embedded `orca` module the plugin uses."""
 

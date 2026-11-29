@@ -6,7 +6,7 @@
 # name = "Arrange by Height"
 # description = "Arranges plates by object height, tallest in the middle. Adds an Arrange tab."
 # author = "bacoj913"
-# version = "1.4.0"
+# version = "1.5.0"
 # ///
 """Arrange by Height: an OrcaSlicer plugin and command-line tool.
 
@@ -82,10 +82,14 @@ DEFAULT_SETTINGS = {
     "smooth_radius": 5,      # 1 ... 10
     "smooth_keep_min": False,
     "share_layers": True,    # one layer height profile for all objects on a plate
+    "tops_company": True,    # regroup: keep small tops from printing alone
+    "tops_outside": True,    # large flat tops away from the center
 }
 MIN_AUTO_GAP = 2.0           # mm, used for "By layer" when there is no brim
 ROW_BAND = 20.0              # mm, row height used to order objects of equal height
 ALIGN_MAX_RATIO = 0.66       # OrcaSlicer leaves an object as is above this axis ratio
+LARGE_TOP_AREA = 1000.0      # mm2 of flat upward surfaces that counts as a large flat top
+SWAP_CANDIDATES = 6          # tallest parts of another plate tried as swap partners
 EPS = 1e-6
 
 # Plate metadata that is no longer valid once objects move.
@@ -118,6 +122,7 @@ class Item:
         self.identify_id = None
         self.rotated = 0.0                    # radians turned about Z by Align to Y axis
         self.moved = False                    # placed by this run
+        self.outer = False                    # placed after the others (large flat top)
         self.old_origin = (0.0, 0.0)          # world origin of the plate the item was on
 
     @property
@@ -444,7 +449,7 @@ def layout_compact(items, bed, gap, margin):
     tallest item, as long as the cluster still fits the bed. The cluster is then centered
     on the bed. Returns the items that did not fit.
     """
-    order = sorted(items, key=lambda i: (-i.height, -(i.width * i.depth), i.index))
+    order = sorted(items, key=lambda i: (i.outer, -i.height, -(i.width * i.depth), i.index))
     room_w = bed.x1 - bed.x0 - 2 * margin
     room_d = bed.y1 - bed.y0 - 2 * margin
     placed = []          # (x0, y0, x1, y1) around the origin
@@ -456,7 +461,10 @@ def layout_compact(items, bed, gap, margin):
             spots = [(-w / 2.0, -d / 2.0)]
         else:
             spots = _candidates(placed, w, d, gap)
-            spots.sort(key=lambda c: (c[0] + w / 2.0) ** 2 + (c[1] + d / 2.0) ** 2)
+            # Nearest the tallest object (at the origin); a large flat top goes as far
+            # from it as the group allows.
+            far = -1.0 if it.outer else 1.0
+            spots.sort(key=lambda c: far * ((c[0] + w / 2.0) ** 2 + (c[1] + d / 2.0) ** 2))
         spot = None
         for x, y in spots:
             rect = (x, y, x + w, y + d)
@@ -524,7 +532,7 @@ def _layout_bounded(items, bed, gap, margin):
     cx, cy = bed.center
     placed = []
     rejected = []
-    for it in sorted(items, key=lambda i: (-i.height, -(i.width * i.depth), i.index)):
+    for it in sorted(items, key=lambda i: (i.outer, -i.height, -(i.width * i.depth), i.index)):
         w, d = it.width, it.depth
         lo_x, hi_x = bed.x0 + margin, bed.x1 - margin - w
         lo_y, hi_y = bed.y0 + margin, bed.y1 - margin - d
@@ -573,7 +581,7 @@ def layout_rows(items, bed, gap, margin):
     """
     room_w = bed.x1 - bed.x0 - 2 * margin
     room_d = bed.y1 - bed.y0 - 2 * margin
-    order = sorted(items, key=lambda i: (-i.height, i.index))
+    order = sorted(items, key=lambda i: (i.outer, -i.height, i.index))
     rows, row, width = [], [], 0.0
     for it in order:
         need = it.width if not row else width + gap + it.width
@@ -650,7 +658,7 @@ def layout_grid(items, bed, gap, margin):
             dist = (x + (cell_w - gap) / 2.0 - cx) ** 2 + (y + (cell_d - gap) / 2.0 - cy) ** 2
             cells.append((dist, r, c, x, y))
     cells.sort()
-    order = sorted(items, key=lambda i: (-i.height, i.index))
+    order = sorted(items, key=lambda i: (i.outer, -i.height, i.index))
     rejected = []
     free = [cell for cell in cells
             if bed.contains_rect(cell[3], cell[4], cell[3] + cell_w - gap,
@@ -666,8 +674,64 @@ def layout_grid(items, bed, gap, margin):
     return rejected
 
 
-def arrange(items, bed, plate_count, settings, config, plate_sequences=None):
-    """Assign items to plates and place them. Returns the new plate count."""
+def improve_company(plates, fits, cost, passes=3):
+    """Move or swap the tallest part of each plate to another plate when that lowers the
+    estimated print time: a part whose top prints alone is slowed for cooling.
+
+    `fits(plate, items)` places the items and says whether they fit; `cost(items)` gives
+    (estimated seconds, the items whose top prints alone). Changes `plates` in place.
+    """
+    cache = {}
+
+    def evaluate(group):
+        key = frozenset(id(i) for i in group)
+        if key not in cache:
+            cache[key] = cost(group) if group else (0.0, set())
+        return cache[key]
+
+    def plate_cost(group):
+        return evaluate(group)[0]
+
+    for _ in range(passes):
+        improved = False
+        for a in range(len(plates)):
+            if len(plates[a]) < 1:
+                continue
+            tallest = max(plates[a], key=lambda i: (i.height, -i.index))
+            if id(tallest) not in evaluate(plates[a])[1]:
+                continue    # its top does not print alone
+            rest = [i for i in plates[a] if i is not tallest]
+            base_a = plate_cost(plates[a])
+            best = None
+            for b in range(len(plates)):
+                if b == a or not plates[b]:
+                    continue
+                base = base_a + plate_cost(plates[b])
+                options = [(rest, plates[b] + [tallest])]
+                # Only tall parts on the other plate can keep it company.
+                for other in sorted(plates[b], key=lambda i: -i.height)[:SWAP_CANDIDATES]:
+                    options.append((rest + [other],
+                                    [i for i in plates[b] if i is not other] + [tallest]))
+                for new_a, new_b in options:
+                    delta = plate_cost(new_a) + plate_cost(new_b) - base
+                    if delta < -0.005 * base and (best is None or delta < best[0]):
+                        if fits(b, new_b) and fits(a, new_a):
+                            best = (delta, b, new_a, new_b)
+            if best:
+                _, b, new_a, new_b = best
+                plates[a], plates[b] = list(new_a), list(new_b)
+                improved = True
+        if not improved:
+            break
+    plates[:] = [p for p in plates if p]
+
+
+def arrange(items, bed, plate_count, settings, config, plate_sequences=None, plate_cost=None):
+    """Assign items to plates and place them. Returns the new plate count.
+
+    `plate_cost(items)`, if given, is the estimated time of a plate; with "regroup" and
+    "tops_company" it is used to keep small tops from printing alone.
+    """
     layouts = {"grid": layout_grid, "rows": layout_rows}
     layout = layouts.get(settings.get("layout"), layout_compact)
     plate_sequences = plate_sequences or {}
@@ -745,6 +809,12 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None):
         for it in items:
             it.moved = True
         fill_plates(items, plates)
+        if plate_cost is not None and settings.get("tops_company", True) and len(plates) > 1:
+            def fits(plate, group):
+                return not layout(group, bed, gap_for(plate, group), margin_for(plate))
+            improve_company(plates, fits, plate_cost)
+            for plate, group in enumerate(plates):
+                layout(group, bed, gap_for(plate, group), margin_for(plate))
     else:
         for it in items:
             it.moved = True
@@ -1247,8 +1317,12 @@ class TimeModel:
         layers, thickness = self.top_shell
         return height_above < max(layers * self.layer_height, thickness) - SLICE_EPSILON
 
-    def plate_time(self, objects):
-        """objects: [(center x, center y, layers, samples)] -> (seconds, plate layers)."""
+    def plate_time(self, objects, lonely=None):
+        """objects: [(center x, center y, layers, samples)] -> (seconds, plate layers).
+
+        `lonely`, a dict, collects {object number: [lowest z, highest z, layers]} for the
+        layers where one object prints alone and is slowed for the minimum layer time.
+        """
         by_z = {}
         for k, (_x, _y, layers, samples) in enumerate(objects):
             top = layers[-1][1] if layers else 0.0
@@ -1263,6 +1337,11 @@ class TimeModel:
         tours = {}
         for key in sorted(by_z):
             t, present = by_z[key]
+            if lonely is not None and len(present) == 1 and t < self.layer_time:
+                k = next(iter(present))
+                entry = lonely.setdefault(k, [key, key, 0])
+                entry[0], entry[1] = min(entry[0], key), max(entry[1], key)
+                entry[2] += 1
             t = max(t, self.layer_time)
             members = frozenset(present)
             if members not in tours:
@@ -1284,6 +1363,21 @@ class TimeModel:
             left.remove(nxt)
             cur = nxt
         return length + math.hypot(cur[0] - points[0][0], cur[1] - points[0][1])
+
+
+def flat_top_area(triangles, z_min):
+    """Area of the flat surfaces that face up (tops of the part and of steps on it)."""
+    area = 0.0
+    for a, b, c in triangles:
+        if min(a[2], b[2], c[2]) <= z_min + SLICE_EPSILON:
+            continue
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length > 0 and nz / length > 0.98:
+            area += 0.5 * nz
+    return area
 
 
 def format_duration(seconds):
@@ -1660,9 +1754,15 @@ class Project:
                 order.append(it.object_id)
         return order
 
-    def _geometry(self):
-        """Per object: model-part triangles of its first instance and slicing parameters."""
-        if getattr(self, "_geom", None) is not None:
+    def _geometry(self, object_ids=None):
+        """Per object: model-part triangles of its first instance, slicing parameters and
+        the area of its flat upward surfaces. Default: the moved objects."""
+        if getattr(self, "_geom", None) is None:
+            self._geom = {}
+        if object_ids is None:
+            object_ids = set(i.object_id for i in self.items if i.moved)
+        missing = set(object_ids) - set(self._geom) - getattr(self, "_no_geom", set())
+        if not missing:
             return self._geom
         first_item = {}
         for it in sorted(self.items, key=lambda i: i.index):
@@ -1670,15 +1770,17 @@ class Project:
         old_index = self._object_index(self._original_order())
         existing = parse_profiles(self.indexed_files.get(LAYER_HEIGHTS_PATH))
         ranges_xml = self.indexed_files.get("Metadata/layer_config_ranges.xml")
-        geom = {}
+        geom = self._geom
+        self._no_geom = getattr(self, "_no_geom", set())
         with zipfile.ZipFile(self.path) as zf:
             lib = MeshLibrary(zf)
             for object_id, it in first_item.items():
-                if not any(i.moved for i in self.items if i.object_id == object_id):
+                if object_id not in missing:
                     continue
                 path = self.build[it.index][1] or "/" + MODEL_PATH
                 tris = lib.triangles(path, object_id, it.transform, parts=self._parts(object_id))
                 if not tris:
+                    self._no_geom.add(object_id)
                     continue
                 zs = [v[2] for t in tris for v in t]
                 obj_config = (self.info.get(object_id) or {}).get("config") or {}
@@ -1689,9 +1791,21 @@ class Project:
                 if not has_profile:
                     before = default_profile(params, ranges)
                 geom[object_id] = {"tris": tris, "params": params, "ranges": ranges,
-                                   "before": before, "has_profile": has_profile}
-        self._geom = geom
+                                   "before": before, "has_profile": has_profile,
+                                   "top_area": flat_top_area(tris, min(zs))}
         return geom
+
+    def _samples(self, object_id, profile_key):
+        """Layers and their (outline length, area) for one object and profile."""
+        g = self._geom[object_id]
+        cache = g.setdefault("samples", {})
+        if profile_key not in cache:
+            layers = object_layers(g["params"], g[profile_key])
+            if "section" not in g:
+                g["section"] = CrossSection(g["tris"])
+            cache[profile_key] = (layers,
+                                  g["section"].sample([0.5 * (a + b) for a, b in layers]))
+        return cache[profile_key]
 
     def layer_heights(self, settings):
         """Adaptive and smoothed layer heights for the moved objects.
@@ -1749,23 +1863,11 @@ class Project:
         return out
 
     def estimate(self):
-        """Estimated print time of the arranged plates, before and after."""
+        """Estimated print time of the arranged plates, before and after, and the parts
+        whose top prints alone after arranging."""
         geom = self._geometry()
         model = TimeModel(self.config)
-        samples = {}
-
-        def object_entry(it, cx, cy, profile_key):
-            g = geom[it.object_id]
-            profile = g[profile_key]
-            layers = object_layers(g["params"], profile)
-            key = (it.object_id, profile_key)
-            if key not in samples:
-                if "section" not in g:
-                    g["section"] = CrossSection(g["tris"])
-                samples[key] = g["section"].sample([0.5 * (a + b) for a, b in layers])
-            return (cx, cy, layers, samples[key])
-
-        result = {}
+        result = {"lonely": []}
         for which in ("before", "after"):
             plates = {}
             for it in self.items:
@@ -1775,19 +1877,28 @@ class Project:
                     plate = it.old_plate
                     cx = (it.bbox[0] + it.bbox[3]) / 2.0
                     cy = (it.bbox[1] + it.bbox[4]) / 2.0
-                    key = "before"
                 else:
                     plate = it.plate
                     cx, cy = it.x + it.width / 2.0, it.y + it.depth / 2.0
-                    geom[it.object_id]["after"] = self.profiles.get(
-                        it.object_id, geom[it.object_id]["before"])
-                    key = "after"
-                plates.setdefault(plate, []).append(object_entry(it, cx, cy, key))
+                    g = geom[it.object_id]
+                    after = self.profiles.get(it.object_id, g["before"])
+                    if g.get("after") is not after:
+                        g["after"] = after
+                        g.get("samples", {}).pop("after", None)
+                layers, samples = self._samples(it.object_id, which)
+                plates.setdefault(plate, []).append((it, (cx, cy, layers, samples)))
             seconds = layers = 0
-            for objs in plates.values():
-                t, n = model.plate_time(objs)
+            for plate in sorted(plates):
+                entries = plates[plate]
+                lonely = {} if which == "after" else None
+                t, n = model.plate_time([e for _, e in entries], lonely)
                 seconds += t
                 layers += n
+                for k, (z0, z1, count) in sorted((lonely or {}).items()):
+                    it = entries[k][0]
+                    result["lonely"].append({
+                        "plate": plate + 1, "z0": z0, "z1": z1, "layers": count,
+                        "name": self.names.get(it.object_id) or "Object %s" % it.object_id})
             result[which] = seconds
             result[which + "_layers"] = layers
         return result
@@ -1852,8 +1963,36 @@ class Project:
         before = {it.index: it.plate for it in self.items}
         for it in self.items:
             it.old_plate = it.plate
+        mode = settings.get("plates")
+        target = int(settings.get("plate_index", 0))
+        candidates = [it for it in self.items if mode != "current" or it.plate == target]
+        plate_cost = None
+        if settings.get("tops_outside", True) or (
+                mode == "regroup" and settings.get("tops_company", True)):
+            geom = self._geometry(set(it.object_id for it in candidates))
+            if settings.get("tops_outside", True):
+                for it in candidates:
+                    g = geom.get(it.object_id)
+                    it.outer = bool(g) and g["top_area"] >= LARGE_TOP_AREA
+                if all(it.outer for it in candidates):
+                    for it in candidates:
+                        it.outer = False
+            if mode == "regroup" and settings.get("tops_company", True):
+                model = TimeModel(self.config)
+
+                def group_cost(group):
+                    entries, members = [], []
+                    for it in group:
+                        if it.object_id in geom:
+                            layers, samples = self._samples(it.object_id, "before")
+                            entries.append((0.0, 0.0, layers, samples))
+                            members.append(it)
+                    lonely = {}
+                    seconds = model.plate_time(entries, lonely)[0]
+                    return seconds, set(id(members[k]) for k in lonely)
+                plate_cost = group_cost
         self.new_plate_count = arrange(self.items, self.bed, self.plate_count, settings,
-                                       self.config, self.plate_sequences)
+                                       self.config, self.plate_sequences, plate_cost)
         moved = [it for it in self.items if it.moved]
         self.changed_plates = set(it.plate for it in moved) | set(before[it.index] for it in moved)
         self.profiles = self.layer_heights(settings)
@@ -2065,6 +2204,15 @@ select { min-width: 90px; }
     height</label>
   <div class="note">Tallest objects on plate 1. Objects of similar height share a plate.</div>
 </fieldset>
+<fieldset><legend>Tops</legend>
+  <label><input type="checkbox" id="tops_company"> Give small tops company</label>
+  <div class="note">All plates, regroup by height: moves parts between plates when that
+    keeps a small top from printing alone, which slows it down for cooling. Other plate
+    modes list the parts whose top prints alone.</div>
+  <label><input type="checkbox" id="tops_outside"> Large flat tops at the outside</label>
+  <div class="note">Parts with 1000 mm&sup2; or more of flat top surface are placed last,
+    away from the tall parts in the center.</div>
+</fieldset>
 <fieldset><legend>Align to Y Axis</legend>
   <select id="align"><option value="auto">Auto</option><option value="on">On</option>
     <option value="off">Off</option></select>
@@ -2147,6 +2295,9 @@ function applyState(st) {
   if (s.smooth !== undefined) document.getElementById('smooth').checked = !!s.smooth;
   if (s.smooth_radius !== undefined) document.getElementById('radius').value = s.smooth_radius;
   if (s.share_layers !== undefined) document.getElementById('share').checked = !!s.share_layers;
+  ['tops_company', 'tops_outside'].forEach(function (id) {
+    if (s[id] !== undefined) document.getElementById(id).checked = !!s[id];
+  });
   if (s.smooth_keep_min !== undefined) {
     document.getElementById('keep_min').checked = !!s.smooth_keep_min;
   }
@@ -2237,7 +2388,9 @@ function settings() {
     smooth: document.getElementById('smooth').checked,
     smooth_radius: Number(document.getElementById('radius').value),
     smooth_keep_min: document.getElementById('keep_min').checked,
-    share_layers: document.getElementById('share').checked
+    share_layers: document.getElementById('share').checked,
+    tops_company: document.getElementById('tops_company').checked,
+    tops_outside: document.getElementById('tops_outside').checked
   };
 }
 document.getElementById('out').addEventListener('input', function () { outEdited = true; });
@@ -2275,6 +2428,8 @@ pick('output', 'new');
 document.getElementById('quality').value = 0.5;
 document.getElementById('radius').value = 5;
 document.getElementById('share').checked = true;
+document.getElementById('tops_company').checked = true;
+document.getElementById('tops_outside').checked = true;
 updateLayerControls();
 orca.postMessage({type: 'ready'});
 </script></body></html>
@@ -2344,6 +2499,8 @@ def _clean_settings(raw, saved):
         "smooth_radius": int(_clamp_number(raw.get("smooth_radius"), 1, 10, 5)),
         "smooth_keep_min": bool(raw.get("smooth_keep_min")),
         "share_layers": bool(raw.get("share_layers", True)),
+        "tops_company": bool(raw.get("tops_company", True)),
+        "tops_outside": bool(raw.get("tops_outside", True)),
     }
 
 
@@ -2363,6 +2520,20 @@ def estimate_text(est):
             "Plate layers: %d before, %d after. Rough estimate: slice to confirm." % (
                 format_duration(before), format_duration(after), change,
                 est["before_layers"], est["after_layers"]))
+
+
+def lonely_text(lonely, limit=5):
+    """Lines naming the parts whose top layers print alone and slow down for cooling."""
+    if not lonely:
+        return ""
+    lines = ["\nPrints alone, slowed for cooling (put a part of similar height on the "
+             "same plate):"]
+    for entry in sorted(lonely, key=lambda e: -e["layers"])[:limit]:
+        lines.append("  Plate %d: %s, %.1f to %.1f mm (%d layers)" % (
+            entry["plate"], entry["name"], entry["z0"], entry["z1"], entry["layers"]))
+    if len(lonely) > limit:
+        lines.append("  and %d more." % (len(lonely) - limit))
+    return "\n".join(lines)
 
 
 def _count(n, word):
@@ -2410,6 +2581,7 @@ def run_live(raw_settings, out_path, saved):
     if summary["layer_heights"]:
         text += " Set layer heights for %s." % _count(summary["layer_heights"], "object")
     text += "\n" + estimate_text(summary["estimate"])
+    text += lonely_text(summary["estimate"].get("lonely"))
     if backup:
         text += "\nReplaced %s (backup: %s)." % (out_path, os.path.basename(backup))
     else:
@@ -2621,6 +2793,10 @@ def main(argv=None):
     parser.add_argument("--keep-min", action="store_true", help="smooth: keep min")
     parser.add_argument("--each-separately", action="store_true",
                         help="give each object its own layer heights")
+    parser.add_argument("--no-tops-company", action="store_true",
+                        help="regroup: do not move parts to keep small tops company")
+    parser.add_argument("--no-large-tops-outside", action="store_true",
+                        help="do not place parts with large flat tops at the outside")
     parser.add_argument("--align-y", choices=("auto", "on", "off"), default="auto",
                         help="turn long objects along Y (auto: on for i3 printers)")
     args = parser.parse_args(argv)
@@ -2641,7 +2817,9 @@ def main(argv=None):
                 "adaptive": args.adaptive is not None,
                 "adaptive_quality": args.adaptive if args.adaptive is not None else 0.5,
                 "smooth": args.smooth is not None, "smooth_radius": args.smooth or 5,
-                "smooth_keep_min": args.keep_min, "share_layers": not args.each_separately}
+                "smooth_keep_min": args.keep_min, "share_layers": not args.each_separately,
+                "tops_company": not args.no_tops_company,
+                "tops_outside": not args.no_large_tops_outside}
     try:
         summary = arrange_file(args.input, out, settings)
     except ArrangeError as err:
@@ -2649,7 +2827,7 @@ def main(argv=None):
         return 1
     print("Arranged %s on %s: %s" % (_count(summary["objects"], "object"),
                                      _count(summary["plates"], "plate"), out))
-    print(estimate_text(summary["estimate"]))
+    print(estimate_text(summary["estimate"]) + lonely_text(summary["estimate"].get("lonely")))
     return 0
 
 
