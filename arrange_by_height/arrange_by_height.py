@@ -6,7 +6,7 @@
 # name = "Arrange by Height"
 # description = "Arranges plates by object height, tallest in the middle. Adds an Arrange tab."
 # author = "bacoj913"
-# version = "1.3.0"
+# version = "1.4.0"
 # ///
 """Arrange by Height: an OrcaSlicer plugin and command-line tool.
 
@@ -43,6 +43,7 @@ import math
 import os
 import re
 import shutil
+import subprocess
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
@@ -2016,6 +2017,8 @@ select { min-width: 90px; }
 #arrange { width: 100%; padding: 6px; font-weight: 600; }
 #status { margin: 0 0 12px; min-height: 1.2em; white-space: pre-wrap; }
 #status.error { color: #d9534f; }
+#open { margin: 0 0 12px; padding: 4px 14px; }
+#open[hidden] { display: none; }
 .plates { display: flex; flex-wrap: wrap; gap: 16px; }
 .plate { width: 340px; }
 .plate svg { width: 340px; height: 340px; display: block; }
@@ -2100,6 +2103,7 @@ select { min-width: 90px; }
 <div class="main">
   <h3>Result</h3>
   <div id="status">Set the options and click Arrange.</div>
+  <button id="open" hidden>Open Project</button>
   <div class="legend" id="legend" hidden><span>Short</span><span class="bar"></span>
     <span>Tall</span></div>
   <div class="plates" id="plates"></div>
@@ -2237,6 +2241,9 @@ function settings() {
   };
 }
 document.getElementById('out').addEventListener('input', function () { outEdited = true; });
+document.getElementById('open').onclick = function () {
+  orca.postMessage({type: 'open', path: this.dataset.path});
+};
 document.getElementById('arrange').onclick = function () {
   setStatus('Arranging...');
   document.getElementById('arrange').disabled = true;
@@ -2254,6 +2261,9 @@ orca.onMessage(function (msg) {
     document.getElementById('arrange').disabled = false;
     setStatus(msg.text, !msg.ok);
     if (msg.ok) drawPlates(msg.summary);
+    const open = document.getElementById('open');
+    open.hidden = !(msg.ok && msg.summary && msg.summary.path);
+    open.dataset.path = open.hidden ? '' : msg.summary.path;
   }
 });
 pick('spacing', 'auto');
@@ -2343,11 +2353,15 @@ def estimate_text(est):
     if before <= 0:
         return "Estimated print time: not available."
     delta = after - before
-    sign = "+" if delta >= 0 else "-"
-    return ("Estimated print time of the arranged plates: %s before, %s after (%s%s, %s%d%%). "
+    if abs(delta) < 30:
+        change = "about the same"
+    else:
+        sign = "+" if delta > 0 else "-"
+        change = "%s%s, %s%d%%" % (sign, format_duration(abs(delta)), sign,
+                                   round(abs(delta) / before * 100))
+    return ("Estimated print time of the arranged plates: %s before, %s after (%s). "
             "Plate layers: %d before, %d after. Rough estimate: slice to confirm." % (
-                format_duration(before), format_duration(after), sign,
-                format_duration(abs(delta)), sign, round(abs(delta) / before * 100),
+                format_duration(before), format_duration(after), change,
                 est["before_layers"], est["after_layers"]))
 
 
@@ -2397,12 +2411,89 @@ def run_live(raw_settings, out_path, saved):
         text += " Set layer heights for %s." % _count(summary["layer_heights"], "object")
     text += "\n" + estimate_text(summary["estimate"])
     if backup:
-        text += ("\nReplaced %s (backup: %s).\nTo see the result, open the project again "
-                 "with File > Recent Projects. If OrcaSlicer asks to save changes, click "
-                 "Don't Save, or the result is overwritten." % (out_path, os.path.basename(backup)))
+        text += "\nReplaced %s (backup: %s)." % (out_path, os.path.basename(backup))
     else:
-        text += "\nSaved to %s\nOpen it with File > Open Project." % out_path
+        text += "\nSaved to %s" % out_path
+    text += "\nThe open project is not updated: click Open Project to open the result."
+    summary["path"] = out_path
+    summary["replaced"] = bool(backup)
     return True, text, summary, settings
+
+
+# ---------------------------------------------------------------------------
+# Opening the result
+# ---------------------------------------------------------------------------
+
+def host_executable():
+    """Path of the program this code runs in (OrcaSlicer), or "" if unknown."""
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            if ctypes.windll.kernel32.GetModuleFileNameW(None, buf, len(buf)):
+                return buf.value
+        elif sys.platform == "darwin":
+            import ctypes
+            import ctypes.util
+            libc = ctypes.CDLL(ctypes.util.find_library("c"))
+            size = ctypes.c_uint32(4096)
+            buf = ctypes.create_string_buffer(size.value)
+            if libc._NSGetExecutablePath(buf, ctypes.byref(size)) == 0:
+                return os.path.realpath(buf.value.decode("utf-8"))
+        else:
+            return os.path.realpath("/proc/self/exe")
+    except Exception:
+        pass
+    return ""
+
+
+def open_command(path, platform, exe, env):
+    """The command that opens `path` in OrcaSlicer, or None to use the file association.
+
+    OrcaSlicer loads the file in the running window when "Allow only one OrcaSlicer
+    instance" is on, and in a new window otherwise.
+    """
+    exe = exe or ""
+    is_orca = "orca" in os.path.basename(exe).lower()
+    if platform == "darwin":
+        marker = ".app/"
+        if marker in exe:
+            return ["open", "-a", exe[:exe.index(marker) + len(marker) - 1], path]
+        return ["open", "-a", "OrcaSlicer", path]
+    if platform.startswith("win"):
+        return [exe, path] if is_orca and exe.lower().endswith(".exe") else None
+    if env.get("APPIMAGE"):
+        return [env["APPIMAGE"], path]
+    if is_orca:
+        return [exe, path]
+    return ["xdg-open", path]
+
+
+def open_in_orca(path):
+    """Ask the system to open `path` in OrcaSlicer. Returns an error text, or ""."""
+    if not path or not os.path.exists(path):
+        return "The file %s does not exist." % path
+    cmd = open_command(path, sys.platform, host_executable(), os.environ)
+    try:
+        if cmd is None:
+            os.startfile(path)  # Windows file association
+        else:
+            flags = 0
+            if sys.platform.startswith("win"):
+                flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                    subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, close_fds=True, creationflags=flags)
+    except Exception as err:
+        return "Could not open %s: %s" % (path, err)
+    return ""
+
+
+OPEN_PROMPT = ("Open the arranged project now?\n\n"
+               "OrcaSlicer opens it in a new window, or in this window when "
+               "\"Allow only one OrcaSlicer instance\" is on in Preferences.\n\n"
+               "This window still shows the project before arranging. Close it without "
+               "saving%s.")
 
 
 if orca is not None:
@@ -2470,6 +2561,26 @@ if orca is not None:
                     self.save_config(json.dumps(settings))
                 self.post_message({"type": "result", "ok": ok, "text": text,
                                    "summary": summary})
+                if ok:
+                    self._offer_open(summary)
+            elif kind == "open":
+                self._open(data.get("path"))
+
+        def _offer_open(self, summary):
+            note = (": saving there would write the old layout over the arranged file"
+                    if summary.get("replaced") else "")
+            try:
+                choice = orca.host.ui.message(OPEN_PROMPT % note, title="Arrange by Height",
+                                              buttons="yes_no", icon="question")
+            except Exception:
+                return
+            if choice == "yes":
+                self._open(summary.get("path"))
+
+        def _open(self, path):
+            error = open_in_orca(path)
+            if error:
+                orca.host.ui.message(error, title="Arrange by Height", icon="warning")
 
         def on_lifecycle_event(self, event, ctx):
             if event in (orca.LifecycleEvent.ProjectOpened, orca.LifecycleEvent.NewProject,

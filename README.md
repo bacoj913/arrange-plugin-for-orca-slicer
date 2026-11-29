@@ -36,7 +36,7 @@ plugin therefore:
 2. Arranges the copy.
 3. Writes it over the project file, or to a new file.
 
-The open window is not updated. Open the file again to see the result.
+The open window is not updated: the plugin then offers to open the result in OrcaSlicer.
 
 ## Requirements
 
@@ -66,11 +66,15 @@ OrcaSlicer data folder:
 2. Click the **Arrange** tab in the top bar.
 3. Choose the settings, then click **Arrange**.
 4. On the first run, OrcaSlicer asks to allow the plugin to write files. Allow it.
-5. Check the preview, then open the project again:
-   - **Save to: Project file**: **File > Recent Projects**, then your project. If
-     OrcaSlicer asks to save changes, click **Don't Save**. Saving would write the old
-     arrangement back over the new one.
-   - **Save to: New file**: **File > Open Project**, then `<project>-arranged.3mf`.
+5. After arranging, the plugin asks **Open the arranged project now?** Click **Yes** to
+   open it in OrcaSlicer, or **No** to check the preview first and click **Open Project**
+   under the result later.
+6. Close the window that still shows the project before arranging, without saving.
+   Saving it would write the old layout over the arranged file.
+
+OrcaSlicer opens the file in a new window. With **Preferences > Allow only one OrcaSlicer
+instance** on, it opens it in the current window instead. The first time, OrcaSlicer asks
+to allow the plugin to start a program (OrcaSlicer itself, to open the file); allow it.
 
 The settings are saved for the next run. If the tab is not shown, check **Preferences >
 General > Plugins > Visible plugin pages**: further plugin tabs collapse into a dropdown on

@@ -5,6 +5,7 @@ import math
 import os
 import sys
 import tempfile
+import types
 import time
 import unittest
 import zipfile
@@ -744,6 +745,9 @@ class SharedLayersTest(Base):
         text = abh.estimate_text({"before": 3600, "after": 2700, "before_layers": 470,
                                   "after_layers": 397})
         self.assertIn("1 h 00 min before, 45 min after (-15 min, -25%)", text)
+        same = abh.estimate_text({"before": 600, "after": 590, "before_layers": 1,
+                                  "after_layers": 1})
+        self.assertIn("(about the same)", same)
         self.assertIn("470 before, 397 after", text)
 
     def test_format_duration(self):
@@ -801,6 +805,32 @@ class EdgeMarginTest(Base):
         objects = [(20, 20, 10 + i, [translate(30 + 25 * i, 30)]) for i in range(4)]
         _, project, _ = self.run_arrange(objects, config=cfg)
         self.assert_valid(project, 5.0)
+
+
+class OpenTest(unittest.TestCase):
+    def test_commands(self):
+        f = "/p/a.3mf"
+        mac = "/Applications/OrcaSlicer.app/Contents/MacOS/OrcaSlicer"
+        self.assertEqual(abh.open_command(f, "darwin", mac, {}),
+                         ["open", "-a", "/Applications/OrcaSlicer.app", f])
+        self.assertEqual(abh.open_command(f, "darwin", "", {}),
+                         ["open", "-a", "OrcaSlicer", f])
+        win = "C:\\Program Files\\OrcaSlicer\\orca-slicer.exe"
+        self.assertEqual(abh.open_command(f, "win32", win, {}), [win, f])
+        self.assertIsNone(abh.open_command(f, "win32", "C:\\python.exe", {}))
+        self.assertEqual(abh.open_command(f, "linux", "/usr/bin/orca-slicer", {}),
+                         ["/usr/bin/orca-slicer", f])
+        self.assertEqual(abh.open_command(f, "linux", "/tmp/.mount_x/bin/orca-slicer",
+                                          {"APPIMAGE": "/home/u/Orca.AppImage"}),
+                         ["/home/u/Orca.AppImage", f])
+        self.assertEqual(abh.open_command(f, "linux", "/usr/bin/python3", {}),
+                         ["xdg-open", f])
+
+    def test_missing_file(self):
+        self.assertIn("does not exist", abh.open_in_orca("/no/such/file.3mf"))
+
+    def test_host_executable(self):
+        self.assertTrue(os.path.isabs(abh.host_executable()))
 
 
 class FakeOrca:
@@ -866,9 +896,17 @@ class FakeOrca:
             def full_config_value(self, key):
                 return "i3" if key == "printer_structure" else None
 
+        self.messages = []
+        self.answer = "no"
+
+        def message(text, title="", buttons="ok", icon="info"):
+            test.messages.append((text, buttons))
+            return test.answer if buttons == "yes_no" else "ok"
+
         host = types.SimpleNamespace(
             model=Model, plater=Plater, preset_bundle=Bundle,
-            plugin=types.SimpleNamespace(storage=lambda: tmp))
+            plugin=types.SimpleNamespace(storage=lambda: tmp),
+            ui=types.SimpleNamespace(message=message))
         m = self.module
         m.host = host
         m.pages = types.SimpleNamespace(PagesPluginCapabilityBase=Base)
@@ -897,6 +935,10 @@ class PluginTest(Base):
             del sys.modules["orca"]
         return mod
 
+    def setUp(self):
+        super().setUp()
+        self.popen = []
+
     def test_page_flow(self):
         make_project(self.src, [(20, 20, 10, [translate(50, 50)]),
                                 (20, 20, 30, [translate(100, 50)])])
@@ -904,6 +946,9 @@ class PluginTest(Base):
         fake = FakeOrca(self.tmp.name, project_path, self.src)
         fake.boxes = [[(40, 40, 0, 60, 60, 10)], [(90, 40, 0, 110, 60, 30)]]
         mod = self.load_plugin(fake)
+        fake.opened = []
+        mod.subprocess = types.SimpleNamespace(
+            Popen=lambda cmd, **kw: fake.opened.append(cmd), DEVNULL=None)
         mod.ArrangeByHeightPlugin().register_capabilities()
         self.assertEqual(fake.module.registered, [mod.ArrangeByHeightPage])
         page = mod.ArrangeByHeightPage()
@@ -936,7 +981,9 @@ class PluginTest(Base):
                                       "layout": "rows"}})
         result = page.sent[-1]
         self.assertTrue(result["ok"], result["text"])
-        self.assertIn("Don't Save", result["text"])
+        self.assertIn("Open Project", result["text"])
+        self.assertEqual(result["summary"]["path"], project_path)
+        self.assertTrue(result["summary"]["replaced"])
         self.assertIn("Estimated print time", result["text"])
         backup = os.path.join(self.tmp.name, "brackets-backup.3mf")
         with open(backup, "rb") as a, open(self.src, "rb") as b:
@@ -944,6 +991,20 @@ class PluginTest(Base):
         with zipfile.ZipFile(project_path) as zf:
             self.assertIn(abh.MODEL_PATH, zf.namelist())
         self.assertNotEqual(open(project_path, "rb").read(), open(self.src, "rb").read())
+        # The prompt after arranging: "no" opens nothing.
+        prompt, buttons = fake.messages[-1]
+        self.assertEqual(buttons, "yes_no")
+        self.assertIn("without saving", prompt)
+        self.assertIn("old layout", prompt)
+        self.assertEqual(fake.opened, [])
+        # "yes" opens the file; so does the Open Project button.
+        fake.answer = "yes"
+        page.on_message({"type": "arrange", "out": "",
+                         "settings": {"output": "replace", "plates": "current"}})
+        self.assertEqual(fake.opened[-1][-1], project_path)
+        page.on_message({"type": "open", "path": project_path})
+        self.assertEqual(len(fake.opened), 2)
+        fake.answer = "no"
 
         page.on_message({"type": "arrange", "out": "bad.txt", "settings": {}})
         self.assertFalse(page.sent[-1]["ok"])
