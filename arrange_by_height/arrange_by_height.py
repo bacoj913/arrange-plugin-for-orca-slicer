@@ -6,7 +6,7 @@
 # name = "Arrange by Height"
 # description = "Arranges plates by object height, tallest in the middle. Adds an Arrange tab."
 # author = "bacoj913"
-# version = "1.5.0"
+# version = "1.5.1"
 # ///
 """Arrange by Height: an OrcaSlicer plugin and command-line tool.
 
@@ -123,6 +123,7 @@ class Item:
         self.rotated = 0.0                    # radians turned about Z by Align to Y axis
         self.moved = False                    # placed by this run
         self.outer = False                    # placed after the others (large flat top)
+        self.name = "Object %s" % object_id
         self.old_origin = (0.0, 0.0)          # world origin of the plate the item was on
 
     @property
@@ -737,13 +738,20 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None, pla
     plate_sequences = plate_sequences or {}
     global_sequence = _str(config.get("print_sequence"), "by layer")
 
-    def margin_for(plate):
-        value = settings.get("edge_margin", "auto")
-        if value in (None, "", "auto"):
-            return edge_margin(config, plate_sequences.get(plate, global_sequence))
-        return max(float(value), 0.0)
+    manual_margin = settings.get("edge_margin", "auto") not in (None, "", "auto")
+    bed_w, bed_d = bed.x1 - bed.x0, bed.y1 - bed.y0
+    skirt = skirt_extent(config)
 
-    margin = min(margin_for(p) for p in range(max(plate_count, 1)))
+    def margin_for(plate, group=()):
+        if manual_margin:
+            return max(float(settings["edge_margin"]), 0.0)
+        margin = edge_margin(config, plate_sequences.get(plate, global_sequence))
+        # As OrcaSlicer's arrange: a part that nearly fills the bed gets the margin back,
+        # down to the room its skirt needs.
+        for it in group:
+            room = min(bed_w - it.width, bed_d - it.depth) / 2.0
+            margin = min(margin, max(skirt, room))
+        return margin
 
     def gap_for(plate, plate_items):
         spacing = settings.get("spacing", "auto")
@@ -751,11 +759,22 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None, pla
             return auto_gap(config, plate_sequences.get(plate, global_sequence), plate_items)
         return max(float(spacing), 0.0)
 
-    for it in items:
-        if (it.width > bed.x1 - bed.x0 - 2 * margin + EPS
-                or it.depth > bed.y1 - bed.y0 - 2 * margin + EPS):
-            raise ArrangeError("Object %s (%.0f x %.0f mm) is larger than the bed." % (
-                it.object_id, it.width, it.depth))
+    def check_size(group, plate):
+        """Raise a clear error for a part that cannot fit on any plate."""
+        for it in group:
+            margin = margin_for(plate, [it])
+            if (it.width > bed_w - 2 * margin + EPS or it.depth > bed_d - 2 * margin + EPS):
+                if it.width > bed_w + EPS or it.depth > bed_d + EPS:
+                    why = "is larger than the bed (%.0f x %.0f mm)" % (bed_w, bed_d)
+                elif manual_margin:
+                    why = ("does not fit inside the %.1f mm edge margin (%.0f x %.0f mm "
+                           "usable). Lower Edge Margin" % (
+                               margin, bed_w - 2 * margin, bed_d - 2 * margin))
+                else:
+                    why = ("does not fit inside the room its skirt needs at the bed edge "
+                           "(%.1f mm). Lower the skirt distance or loops" % margin)
+                raise ArrangeError("%s (%.0f x %.0f mm, plate %d) %s." % (
+                    it.name, it.width, it.depth, it.plate + 1, why))
 
     def fill_plates(queue, plates):
         """Put the tallest-first `queue` on new plates. Each plate takes the longest run of
@@ -769,14 +788,15 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None, pla
             while lo < hi:
                 mid = (lo + hi + 1) // 2
                 trial = queue[:mid]
-                if layout(trial, bed, gap_for(plate, trial), margin_for(plate)):
+                if layout(trial, bed, gap_for(plate, trial), margin_for(plate, trial)):
                     hi = mid - 1
                 else:
                     lo = mid
             if lo == 0:
-                raise ArrangeError("Object %s does not fit on a plate." % queue[0].object_id)
+                raise ArrangeError("%s (%.0f x %.0f mm) does not fit on a plate." % (
+                    queue[0].name, queue[0].width, queue[0].depth))
             chosen = queue[:lo]
-            layout(chosen, bed, gap_for(plate, chosen), margin_for(plate))
+            layout(chosen, bed, gap_for(plate, chosen), margin_for(plate, chosen))
             for it in chosen:
                 it.plate = plate
             plates.append(chosen)
@@ -800,7 +820,8 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None, pla
             raise ArrangeError("Plate %d is empty." % (target + 1))
         for it in chosen:
             it.moved = True
-        overflow = layout(chosen, bed, gap_for(target, chosen), margin_for(target))
+        check_size(chosen, target)
+        overflow = layout(chosen, bed, gap_for(target, chosen), margin_for(target, chosen))
         for it in overflow:
             chosen.remove(it)
         # Objects that do not fit go to new plates at the end.
@@ -808,16 +829,19 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None, pla
     elif settings.get("plates") == "regroup":
         for it in items:
             it.moved = True
+        check_size(items, 0)
         fill_plates(items, plates)
         if plate_cost is not None and settings.get("tops_company", True) and len(plates) > 1:
             def fits(plate, group):
-                return not layout(group, bed, gap_for(plate, group), margin_for(plate))
+                return not layout(group, bed, gap_for(plate, group), margin_for(plate, group))
             improve_company(plates, fits, plate_cost)
             for plate, group in enumerate(plates):
-                layout(group, bed, gap_for(plate, group), margin_for(plate))
+                layout(group, bed, gap_for(plate, group), margin_for(plate, group))
     else:
         for it in items:
             it.moved = True
+        for it in items:
+            check_size([it], it.plate)
         groups = {}
         for it in items:
             groups.setdefault(it.plate, []).append(it)
@@ -825,7 +849,7 @@ def arrange(items, bed, plate_count, settings, config, plate_sequences=None, pla
         overflow = []
         for plate, plate_items in enumerate(plates):
             rejected = layout(plate_items, bed, gap_for(plate, plate_items),
-                              margin_for(plate))
+                              margin_for(plate, plate_items))
             for it in rejected:
                 plate_items.remove(it)
             overflow.extend(rejected)
@@ -1715,6 +1739,8 @@ class Project:
             it = Item(index, object_id, inst, None)
             it.transform = parse_transform(transform)
             it.plate, it.identify_id = mapping.get((object_id, inst), (-1, None))
+            if self.names.get(object_id):
+                it.name = self.names[object_id]
             self.items.append(it)
 
     def load_bboxes(self, bboxes=None, align_y=False, only_plate=None):

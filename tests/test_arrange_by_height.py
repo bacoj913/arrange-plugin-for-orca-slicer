@@ -914,6 +914,48 @@ class TopsTest(Base):
         self.assert_valid(project, 5)
 
 
+class SizeCheckTest(Base):
+    def test_other_plates_not_checked(self):
+        # Plate 1 holds a part that does not fit with the margin; plate 2 is arranged.
+        objects = [(199, 199, 10, [translate(100, 100)]),
+                   (20, 20, 10, [translate(260, 30)]), (20, 20, 20, [translate(300, 30)])]
+        make_project(self.src, objects, plates=[[(0, 0)], [(1, 0), (2, 0)]],
+                     config={"brim_type": "outer_only", "brim_width": "5",
+                             "brim_object_gap": "0"})
+        summary = abh.arrange_file(self.src, self.out, dict(
+            abh.DEFAULT_SETTINGS, plates="current", plate_index=1, edge_margin="3"))
+        self.assertEqual(summary["changed"], [2])
+
+    def test_message_names_the_part(self):
+        make_project(self.src, [(190, 50, 10, [translate(100, 100)])])
+        with self.assertRaises(abh.ArrangeError) as err:
+            abh.arrange_file(self.src, self.out, dict(
+                abh.DEFAULT_SETTINGS, plates="current", plate_index=0, edge_margin="8"))
+        text = str(err.exception)
+        self.assertIn("Part 1 (190 x 50 mm, plate 1)", text)
+        self.assertIn("8.0 mm edge margin (184 x 184 mm usable)", text)
+        self.assertIn("Lower Edge Margin", text)
+        make_project(self.src, [(250, 50, 10, [translate(100, 100)])])
+        with self.assertRaises(abh.ArrangeError) as err:
+            abh.arrange_file(self.src, self.out, dict(abh.DEFAULT_SETTINGS, plates="keep"))
+        self.assertIn("Part 1 (250 x 50 mm, plate 1) is larger than the bed (200 x 200 mm)",
+                      str(err.exception))
+
+    def test_auto_margin_gives_room_back(self):
+        # 196 mm on a 200 mm bed with a 5 mm brim: OrcaSlicer places it; so does Auto.
+        cfg = {"brim_type": "outer_only", "brim_width": "5", "brim_object_gap": "0"}
+        _, project, _ = self.run_arrange([(196, 40, 10, [translate(100, 100)])], config=cfg)
+        it = project.items[0]
+        self.assertAlmostEqual(it.bbox[0], 2.0, places=6)
+        # A skirt keeps its room.
+        cfg.update({"skirt_loops": "1", "skirt_height": "1", "skirt_distance": "2",
+                    "initial_layer_line_width": "0.5"})
+        make_project(self.src, [(198, 40, 10, [translate(100, 100)])], config=cfg)
+        with self.assertRaises(abh.ArrangeError) as err:
+            abh.arrange_file(self.src, self.out, dict(abh.DEFAULT_SETTINGS, plates="keep"))
+        self.assertIn("room its skirt needs", str(err.exception))
+
+
 class FakeOrca:
     """The parts of OrcaSlicer's embedded `orca` module the plugin uses."""
 

@@ -102,6 +102,10 @@ between objects.
 Use Manual for more room, for example to keep parts away from an edge where first layer
 adhesion is poor.
 
+With Auto, a part that nearly fills the bed gets the margin back, down to the room its skirt
+needs, as OrcaSlicer's arrange does. Manual keeps the margin entered. Only the parts being
+arranged are checked: with **Current plate only**, parts on other plates are not.
+
 ### Tops
 
 | Setting | Effect |
