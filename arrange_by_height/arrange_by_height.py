@@ -6,7 +6,7 @@
 # name = "Arrange by Height"
 # description = "Arranges plates by object height, tallest in the middle. Adds an Arrange tab."
 # author = "bacoj913"
-# version = "1.5.1"
+# version = "1.6.0"
 # ///
 """Arrange by Height: an OrcaSlicer plugin and command-line tool.
 
@@ -28,8 +28,9 @@ Layout rules:
   "By object", OrcaSlicer prints in object list order, so tall objects print last.
 - Spacing is a fixed value in mm, or Auto: OrcaSlicer's own arrange spacing for the plate's
   print sequence.
-- Align to Y axis turns each long object so its long side runs along Y, as OrcaSlicer's
-  arrange does for bedslinger printers. Auto turns it on when the printer structure is i3.
+- Align to Y axis turns each long object a quarter turn so its long side runs along Y, as
+  OrcaSlicer's arrange does for bedslinger printers (which turns by any angle). Auto turns it
+  on when the printer structure is i3.
 
 Command line (no OrcaSlicer needed):
     python arrange_by_height.py project.3mf [-o out.3mf] [--spacing auto|MM]
@@ -42,9 +43,11 @@ import json
 import math
 import os
 import re
+import random
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 import xml.etree.ElementTree as ET
 
@@ -84,12 +87,23 @@ DEFAULT_SETTINGS = {
     "share_layers": True,    # one layer height profile for all objects on a plate
     "tops_company": True,    # regroup: keep small tops from printing alone
     "tops_outside": True,    # large flat tops away from the center
+    "nest": True,            # pack by the outline seen from above, not the bounding box
+    "flip_180": False,       # allow half turns when they pack better
 }
 MIN_AUTO_GAP = 2.0           # mm, used for "By layer" when there is no brim
 ROW_BAND = 20.0              # mm, row height used to order objects of equal height
 ALIGN_MAX_RATIO = 0.66       # OrcaSlicer leaves an object as is above this axis ratio
+ALIGN_LENGTH_RATIO = math.sqrt(ALIGN_MAX_RATIO)   # the same ratio for side lengths
 LARGE_TOP_AREA = 1000.0      # mm2 of flat upward surfaces that counts as a large flat top
 SWAP_CANDIDATES = 6          # tallest parts of another plate tried as swap partners
+RASTER = 0.5                 # mm, cell size of the outlines used for nesting
+RASTER_OFFSET = 8192         # cells; keeps bit positions positive
+NEST_SPOTS = 10              # free spots tried per part and orientation when nesting
+DENSE_TRIES = 100            # part orders tried by dense packing
+DENSE_SECONDS = 6.0          # time limit of one dense packing
+INFLATION_NONE = 1.0         # mm kept around a part (ArrangePolygon::brim_width)
+INFLATION_SUPPORT = 6.0      # ... with normal supports
+INFLATION_TREE = 12.0        # ... with tree supports (half of 24 mm, for every part)
 EPS = 1e-6
 
 # Plate metadata that is no longer valid once objects move.
@@ -124,6 +138,11 @@ class Item:
         self.moved = False                    # placed by this run
         self.outer = False                    # placed after the others (large flat top)
         self.name = "Object %s" % object_id
+        self.raster = None                    # Raster of the footprint, for nesting
+        self.can_flip = False                 # may be turned by 180 degrees
+        self.flipped = False                  # turned by 180 degrees in this run
+        self.inflation = INFLATION_NONE       # mm kept around it (supports)
+        self.dense = False                    # placed by dense packing
         self.old_origin = (0.0, 0.0)          # world origin of the plate the item was on
 
     @property
@@ -282,6 +301,22 @@ def y_align_angle(hull):
     return 0.0 if abs(angle) < 1e-3 else angle
 
 
+def quarter_turn_to_y(hull):
+    """A quarter turn (radians) that puts a part's long side along Y, or 0.
+
+    Only whole quarter turns, so parts keep the straight edges they are modeled with:
+    OrcaSlicer's own rule (y_align_angle) turns an L-shaped part or a part with a slanted
+    end by odd angles, which packs badly. A part is turned when its depth is less than
+    ALIGN_LENGTH_RATIO of its width.
+    """
+    xs = [p[0] for p in hull]
+    ys = [p[1] for p in hull]
+    width, depth = max(xs) - min(xs), max(ys) - min(ys)
+    if width > EPS and depth < ALIGN_LENGTH_RATIO * width:
+        return math.pi / 2.0
+    return 0.0
+
+
 def rotate_z(transform, angle, pivot):
     """Turn a 3MF transform by `angle` about the vertical line through `pivot` (x, y)."""
     c, s = math.cos(angle), math.sin(angle)
@@ -364,10 +399,30 @@ def auto_gap(config, print_sequence, items):
         if items and all(it.height < nozzle_height for it in items):
             return MAX_OUTER_NOZZLE_DIAMETER + 0.01
         return _num(config.get("extruder_clearance_radius"), 40.0) + 0.01
-    gap = 2.0 * brim_extent(config)
+    # OrcaSlicer keeps 1 mm around each part (brims may overlap), 6 mm with normal
+    # supports; with tree supports on the plate, 12 mm around every part.
+    inflations = [getattr(it, "inflation", INFLATION_NONE) for it in items] or [INFLATION_NONE]
+    if max(inflations) >= INFLATION_TREE:
+        gap = 2.0 * INFLATION_TREE
+    else:
+        gap = 2.0 * max(inflations)
     if per_object_skirt(config):
         gap += 2.0 * skirt_extent(config)
     return max(gap, MIN_AUTO_GAP)
+
+
+def support_inflation(config, object_config, has_manual_supports):
+    """Room OrcaSlicer's arrange keeps around a part for its supports. Manual supports
+    only count when the part has painted supports or a support enforcer."""
+    def value(key, default):
+        v = object_config.get(key)
+        return v if v not in (None, "") else config.get(key, default)
+    if _str(value("enable_support", "0"), "0") in ("0", "false", ""):
+        return INFLATION_NONE
+    kind = _str(value("support_type", "normal(auto)"), "normal(auto)")
+    if "manual" in kind and not has_manual_supports:
+        return INFLATION_NONE
+    return INFLATION_TREE if kind.startswith("tree") else INFLATION_SUPPORT
 
 
 def align_enabled(settings, config):
@@ -433,6 +488,9 @@ def _candidates(placed, w, d, gap):
     """Spots for a w x d item that touch an item already placed (at `gap` distance)."""
     out = []
     for p in placed:
+        # The four corners, from which a part can slide diagonally into an inner corner.
+        out += [(p[2] + gap, p[3] + gap), (p[0] - gap - w, p[3] + gap),
+                (p[2] + gap, p[1] - gap - d), (p[0] - gap - w, p[1] - gap - d)]
         pcx, pcy = (p[0] + p[2]) / 2.0, (p[1] + p[3]) / 2.0
         for y in (p[1], p[3] - d, pcy - d / 2.0):
             out.append((p[2] + gap, y))
@@ -443,6 +501,665 @@ def _candidates(placed, w, d, gap):
     return out
 
 
+class Raster:
+    """A part's footprint seen from above, on a grid of RASTER mm cells, from the corner
+    of its bounding box. rows[j] has bit i set when cell (i, j) is covered."""
+
+    def __init__(self, rows, width):
+        self.rows = rows
+        self.width = width
+        self._dilated = {}
+
+    @classmethod
+    def from_triangles(cls, triangles, x0, y0, width_mm, depth_mm, res=RASTER):
+        cols = max(int(math.ceil(width_mm / res - 1e-6)), 1)
+        nrows = max(int(math.ceil(depth_mm / res - 1e-6)), 1)
+        rows = [0] * nrows
+        for a, b, c in triangles:
+            # The shadow of a closed part is covered by its faces that do not face down.
+            if (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0:
+                continue
+            ymin, ymax = min(a[1], b[1], c[1]), max(a[1], b[1], c[1])
+            # Cells are half open: an edge on a cell boundary does not reach the next cell.
+            j0 = max(int((ymin - y0) / res + 1e-6), 0)
+            j1 = min(int((ymax - y0) / res - 1e-6), nrows - 1)
+            for j in range(j0, j1 + 1):
+                yb = y0 + j * res
+                yt = yb + res
+                xs = [p[0] for p in (a, b, c) if yb - 1e-9 <= p[1] <= yt + 1e-9]
+                for p, q in ((a, b), (b, c), (c, a)):
+                    for yl in (yb, yt):
+                        if (p[1] - yl) * (q[1] - yl) < 0:
+                            xs.append(p[0] + (yl - p[1]) / (q[1] - p[1]) * (q[0] - p[0]))
+                if not xs:
+                    continue
+                i0 = max(int((min(xs) - x0) / res + 1e-6), 0)
+                i1 = min(int((max(xs) - x0) / res - 1e-6), cols - 1)
+                if i1 >= i0:
+                    rows[j] |= ((1 << (i1 - i0 + 1)) - 1) << i0
+        return cls(rows, cols)
+
+    def flipped(self):
+        """The footprint turned by 180 degrees about the center of its bounding box."""
+        w = self.width
+        out = []
+        for m in reversed(self.rows):
+            r = int(bin(m)[2:].zfill(w)[::-1], 2) if m else 0
+            out.append(r)
+        return Raster(out, w)
+
+    def dilated(self, d):
+        """(rows, offset): the footprint grown by d cells, starting d cells lower left."""
+        if d not in self._dilated:
+            out = [0] * (len(self.rows) + 2 * d)
+            # Square corners, as OrcaSlicer grows outlines (jtSquare): the gap holds in
+            # every direction.
+            grown_rows = []
+            for m in self.rows:
+                grown = m
+                for _ in range(2 * d):
+                    grown |= grown << 1
+                grown_rows.append(grown)
+            for dy in range(2 * d + 1):
+                for j, grown in enumerate(grown_rows):
+                    if grown:
+                        out[j + dy] |= grown
+            self._dilated[d] = out
+        return self._dilated[d], -d
+
+
+class _Occupancy:
+    """Cells taken by placed parts (grown by the gap), around the origin."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def hits(self, rows, gx, gy, off=0):
+        shift = gx + off + RASTER_OFFSET
+        get = self.rows.get
+        for j, m in enumerate(rows):
+            if m and get(gy + off + j, 0) & (m << shift):
+                return True
+        return False
+
+    def add(self, rows, gx, gy, off=0):
+        shift = gx + off + RASTER_OFFSET
+        for j, m in enumerate(rows):
+            if m:
+                key = gy + off + j
+                self.rows[key] = self.rows.get(key, 0) | (m << shift)
+
+
+def _orientations(it):
+    yield False, it.raster
+    if it.can_flip:
+        if getattr(it, "_flipped_raster", None) is None:
+            it._flipped_raster = it.raster.flipped()
+        yield True, it._flipped_raster
+
+
+def _slide(occ, raster, gx, gy, w_cells, d_cells, toward=(0.0, 0.0)):
+    """Move a free spot toward a point (cells) while it stays free: diagonally when it
+    can, else along X or Y. Nests a part into the gaps of the outlines around it, such as
+    the inner corner of an L."""
+    def free(x, y):
+        return not occ.hits(raster.rows, x, y)
+
+    for _ in range(4000):
+        cx = gx + w_cells / 2.0 - toward[0]
+        cy = gy + d_cells / 2.0 - toward[1]
+        sx = 0 if abs(cx) < 1 else (-1 if cx > 0 else 1)
+        sy = 0 if abs(cy) < 1 else (-1 if cy > 0 else 1)
+        if not sx and not sy:
+            break
+        moved = False
+        for big in (16, 4, 1):
+            options = []
+            if sx and sy and big <= abs(cx) and big <= abs(cy):
+                options.append((sx * big, sy * big))
+            if sx and big <= abs(cx):
+                options.append((sx * big, 0))
+            if sy and big <= abs(cy):
+                options.append((0, sy * big))
+            for dx, dy in options:
+                if free(gx + dx, gy + dy):
+                    gx, gy = gx + dx, gy + dy
+                    moved = True
+                    break
+            if moved:
+                break
+        if not moved:
+            break
+    return gx, gy
+
+
+def _layout_compact_nested(items, bed, gap, margin):
+    """layout_compact with footprints: parts nest into the gaps of each other's outline."""
+    res = RASTER
+    d = int(math.ceil(gap / res - 1e-9))
+    order = sorted(items, key=lambda i: (i.outer, -i.height, -(i.width * i.depth), i.index))
+    room_w = (bed.x1 - bed.x0 - 2 * margin) / res
+    room_d = (bed.y1 - bed.y0 - 2 * margin) / res
+    occ = _Occupancy()
+    placed = []          # (x0, y0, x1, y1) in mm, for the spots to try
+    box = None           # cluster bounds in cells
+    rejected = []
+    for it in order:
+        w, dp = it.width, it.depth
+        wc, dc = it.raster.width, len(it.raster.rows)
+        if not placed:
+            spots = [(-w / 2.0, -dp / 2.0)]
+        else:
+            # A cell more than the gap, as the grid rounds; sliding closes it again.
+            spots = _candidates(placed, w, dp, gap + 2 * res)
+            far = -1.0 if it.outer else 1.0
+            spots.sort(key=lambda c: far * ((c[0] + w / 2.0) ** 2 + (c[1] + dp / 2.0) ** 2))
+
+        def room(x, y, wc=wc, dc=dc):
+            if box is None:
+                return wc <= room_w + 1 and dc <= room_d + 1
+            return (max(box[2], x + wc) - min(box[0], x) <= room_w + EPS
+                    and max(box[3], y + dc) - min(box[1], y) <= room_d + EPS)
+
+        best = None
+        for flip, raster in _orientations(it):
+            tried = 0
+            for x, y in spots:
+                gx, gy = int(round(x / res)), int(round(y / res))
+                if occ.hits(raster.rows, gx, gy):
+                    continue
+                if not it.outer and placed:
+                    gx, gy = _slide(occ, raster, gx, gy, wc, dc)
+                if not room(gx, gy):
+                    continue
+                cx, cy = gx + wc / 2.0, gy + dc / 2.0
+                score = (cx * cx + cy * cy) * (-1.0 if it.outer else 1.0)
+                if best is None or score < best[0]:
+                    best = (score, flip, raster, gx, gy)
+                tried += 1
+                if tried >= NEST_SPOTS:
+                    break
+        if best is None:
+            rejected.append(it)
+            continue
+        _, flip, raster, gx, gy = best
+        rows, off = raster.dilated(d)
+        occ.add(rows, gx, gy, off)
+        it.flipped = flip
+        it.x, it.y = gx * res, gy * res
+        placed.append((it.x, it.y, it.x + w, it.y + dp))
+        cell_box = (gx, gy, gx + wc, gy + dc)
+        box = cell_box if box is None else (min(box[0], gx), min(box[1], gy),
+                                            max(box[2], gx + wc), max(box[3], gy + dc))
+    done = [i for i in order if i not in rejected]
+    if done:
+        mm_box = (min(i.x for i in done), min(i.y for i in done),
+                  max(i.x + i.width for i in done), max(i.y + i.depth for i in done))
+        if not _fit_cluster(done, mm_box, bed, margin):
+            for i in items:
+                i.flipped = False
+            return _layout_bounded(items, bed, gap, margin)
+    return rejected
+
+
+def _layout_rows_nested(items, bed, gap, margin):
+    """layout_rows with footprints: parts in a row, and rows, nest into each other."""
+    res = RASTER
+    d = int(math.ceil(gap / res - 1e-9))
+    room_w = (bed.x1 - bed.x0 - 2 * margin) / res
+    room_d = (bed.y1 - bed.y0 - 2 * margin) / res
+    order = sorted(items, key=lambda i: (i.outer, -i.height, i.index))
+
+    def build(seq):
+        """Place seq left to right on y = 0, each slid left into the one before.
+        Returns ([(item, flip, raster, gx, gy)], width in cells)."""
+        occ = _Occupancy()
+        out = []
+        right = None
+        for it in seq:
+            dc = len(it.raster.rows)
+            gy = -int(round(dc / 2.0))
+            best = None
+            for flip, raster in _orientations(it):
+                gx = 0 if right is None else right + d + 1
+                while gx > 0 and not occ.hits(raster.rows, gx - 1, gy):
+                    gx -= 1
+                end = gx + raster.width
+                if best is None or end < best[0]:
+                    best = (end, flip, raster, gx)
+            end, flip, raster, gx = best
+            rows, off = raster.dilated(d)
+            occ.add(rows, gx, gy, off)
+            out.append((it, flip, raster, gx, gy))
+            right = end if right is None else max(right, end)
+        return out, (right or 0)
+
+    rows = []
+    rest = list(order)
+    rejected = []
+    while rest:
+        row = []
+        for it in rest:
+            if it.raster.width > room_w + 1:
+                break
+            trial = row + [it]
+            if build(trial)[1] > room_w + EPS and row:
+                break
+            row = trial
+        if not row:
+            rejected.append(rest.pop(0))
+            continue
+        placed, width = build(_center_out(row))
+        while width > room_w + EPS and len(row) > 1:
+            row = row[:-1]
+            placed, width = build(_center_out(row))
+        rows.append((placed, width))
+        rest = rest[len(row):]
+    # Stack the rows: tallest in the middle, then behind and in front, each slid toward
+    # the middle row.
+    occ = _Occupancy()
+    top = bottom = None
+    final = []
+    for rank in range(len(rows)):
+        placed, width = rows[rank]
+        shift = -int(round(width / 2.0))
+        lo = min(gy for _, _, _, _, gy in placed)
+        hi = max(gy + len(r.rows) for _, _, r, _, gy in placed)
+        if top is None:
+            dy = 0
+        elif rank % 2:      # behind
+            dy = top + d + 1 - lo
+            while not _row_hits(occ, placed, shift, dy - 1):
+                dy -= 1
+        else:               # in front
+            dy = bottom - d - 1 - hi
+            while not _row_hits(occ, placed, shift, dy + 1):
+                dy += 1
+        new_top = hi + dy
+        new_bottom = lo + dy
+        span_top = new_top if top is None else max(top, new_top)
+        span_bottom = new_bottom if bottom is None else min(bottom, new_bottom)
+        if span_top - span_bottom > room_d + EPS:
+            rejected.extend(it for it, _, _, _, _ in placed)
+            continue
+        top, bottom = span_top, span_bottom
+        for it, flip, raster, gx, gy in placed:
+            rws, off = raster.dilated(d)
+            occ.add(rws, gx + shift, gy + dy, off)
+            it.flipped = flip
+            it.x, it.y = (gx + shift) * res, (gy + dy) * res
+            final.append(it)
+    if final:
+        box = (min(i.x for i in final), min(i.y for i in final),
+               max(i.x + i.width for i in final), max(i.y + i.depth for i in final))
+        if not _fit_cluster(final, box, bed, margin):
+            for i in items:
+                i.flipped = False
+            return _layout_bounded(items, bed, gap, margin)
+    return rejected
+
+
+def _runs(rows):
+    """(row, first cell, last cell) of each run of covered cells."""
+    out = []
+    for j, m in enumerate(rows):
+        i = 0
+        while m:
+            low = (m & -m).bit_length() - 1
+            m >>= low
+            i += low
+            n = (~m & (m + 1)).bit_length() - 1
+            out.append((j, i, i + n - 1))
+            m >>= n
+            i += n
+    return out
+
+
+def _spread(x, k):
+    """OR of x >> 0 ... x >> k."""
+    res, cur = x, 1
+    while cur * 2 <= k + 1:
+        res |= res >> cur
+        cur *= 2
+    if k + 1 - cur > 0:
+        res |= res >> (k + 1 - cur)
+    return res
+
+
+def _bottom_left(order, cols, nrows, d):
+    """Bottom-left fill on a grid of cols x nrows cells: each part goes to the lowest,
+    then leftmost, free spot. Returns ({item: (gx, gy, flipped, raster)}, rejected)."""
+    occ = [0] * (nrows + 1)
+    out, rejected = {}, []
+    for it in order:
+        best = None
+        for flip, raster in _orientations(it):
+            wc, dc = raster.width, len(raster.rows)
+            if wc > cols or dc > nrows:
+                continue
+            runs = raster._runs if getattr(raster, "_runs", None) else _runs(raster.rows)
+            raster._runs = runs
+            allowed = (1 << (cols - wc + 1)) - 1
+            for gy in range(0, nrows - dc + 1):
+                if best is not None and gy > best[1]:
+                    break
+                forbid = 0
+                for j, a, b in runs:
+                    o = occ[gy + j]
+                    if o:
+                        forbid |= _spread(o >> a, b - a)
+                        if (forbid & allowed) == allowed:
+                            break
+                free = ~forbid & allowed
+                if free:
+                    gx = (free & -free).bit_length() - 1
+                    if best is None or (gy, gx) < (best[1], best[0]):
+                        best = (gx, gy, flip, raster)
+                    break
+        if best is None:
+            rejected.append(it)
+            continue
+        gx, gy, flip, raster = best
+        rows, off = raster.dilated(d)
+        for j, m in enumerate(rows):
+            y = gy + off + j
+            if 0 <= y < len(occ):
+                sh = gx + off
+                occ[y] |= (m << sh) if sh >= 0 else (m >> -sh)
+        out[id(it)] = best
+    return out, rejected
+
+
+class _Unit:
+    """Parts packed as one: a single part, or two that interlock (members with offsets)."""
+
+    def __init__(self, members, raster):
+        self.members = members        # [(item, gx, gy, flipped, raster)]
+        self.raster = raster
+        self.can_flip = False
+        self.index = min(m[0].index for m in members)
+        self.width = raster.width * RASTER
+        self.depth = len(raster.rows) * RASTER
+
+
+def _union_raster(parts):
+    """Raster of rasters placed at (gx, gy) offsets (all >= 0)."""
+    width = max(gx + r.width for r, gx, gy in parts)
+    rows = [0] * max(gy + len(r.rows) for r, gx, gy in parts)
+    for r, gx, gy in parts:
+        for j, m in enumerate(r.rows):
+            rows[gy + j] |= m << gx
+    return Raster(rows, width)
+
+
+def _offsets(a, b, d):
+    """Offsets (dx, dy) in cells at which raster b sits closest to raster a, at least d
+    cells apart: for each dy, the nearest free dx on the right and on the left."""
+    grown, off = a.dilated(d)
+    wa, da, wb, db = a.width, len(a.rows), b.width, len(b.rows)
+    runs = _runs(b.rows)
+    base = wb + d + 1                 # bit position of dx = 0
+    allowed = (1 << (wa + wb + 2 * d + 2)) - 1
+    out = []
+    for dy in range(-db - d, da + d + 1):
+        forbid = 0
+        for j, lo, hi in runs:
+            row = dy + j - off
+            if 0 <= row < len(grown) and grown[row]:
+                # Shifts s where b's run [lo, hi] at dx = s - base meets grown row bits.
+                forbid |= _spread((grown[row] << (base + off)) >> lo, hi - lo)
+        free = ~forbid & allowed
+        if not free:
+            continue
+        right = free >> base
+        if right:
+            out.append(((right & -right).bit_length() - 1, dy))
+        left = free & ((1 << base) - 1)
+        if left:
+            out.append((left.bit_length() - 1 - base, dy))
+    return out
+
+
+def _best_pair(a, b, d):
+    """Offset (dx, dy) of raster b next to raster a, at least d cells apart, with the
+    smallest common bounding box. Returns (area, dx, dy) or None."""
+    wa, da, wb, db = a.width, len(a.rows), b.width, len(b.rows)
+    best = None
+    for dx, dy in _offsets(a, b, d):
+        w = max(wa, dx + wb) - min(0, dx)
+        h = max(da, dy + db) - min(0, dy)
+        if best is None or w * h < best[0]:
+            best = (w * h, dx, dy)
+    return best
+
+
+def _chain_units(items, d, cols, nrows):
+    """Chains of identical parts facing the same way, each nested into the one before
+    at a constant offset (L shapes stacked into each other's corner)."""
+    units, used = [], set()
+    for same in _shape_groups(items):
+        if len(same) < 2:
+            continue
+        a = same[0].raster
+        wa, da = a.width, len(a.rows)
+        single = (wa + d) * (da + d)
+        best = None
+        for dx, dy in _offsets(a, a, d):
+            if dx == 0 and dy == 0:
+                continue
+            k = len(same)
+            while k > 1 and (wa + abs(dx) * (k - 1) > cols or da + abs(dy) * (k - 1) > nrows):
+                k -= 1
+            if k < 2:
+                continue
+            per_part = (wa + abs(dx) * (k - 1) + d) * (da + abs(dy) * (k - 1) + d) / float(k)
+            # Fewest chains first (a part left on its own wastes the most room), then the
+            # least room per part.
+            score = (-(-len(same) // k), per_part)
+            if per_part <= 0.92 * single and (best is None or score < best[0]):
+                best = (score, dx, dy, k)
+        if best is None:
+            continue
+        _, dx, dy, k = best
+        for start in range(0, len(same), k):
+            chain = same[start:start + k]
+            if len(chain) < 2:
+                break
+            ox = -min(0, dx) * (len(chain) - 1)
+            oy = -min(0, dy) * (len(chain) - 1)
+            members = [(it, ox + n * dx, oy + n * dy, False, a) for n, it in enumerate(chain)]
+            union = _union_raster([(a, mx, my) for _, mx, my, _, _ in members])
+            units.append(_Unit(members, union))
+            used.update(id(it) for it in chain)
+    return units + _singles([i for i in items if id(i) not in used])
+
+
+def _singles(items):
+    units = []
+    for it in items:
+        unit = _Unit([(it, 0, 0, False, it.raster)], it.raster)
+        unit.can_flip = it.can_flip
+        unit.single = it
+        units.append(unit)
+    return units
+
+
+def _difference(a, b):
+    """Cells covered by one raster and not the other, at the best of the alignments up
+    to one cell apart (tracing a turned part can shift its outline by a cell)."""
+    rows = max(len(a.rows), len(b.rows)) + 1
+    best = None
+    for dy in (-1, 0, 1):
+        for dx in (0, 1, 2):
+            total = 0
+            for j in range(-1, rows):
+                ra = a.rows[j] if 0 <= j < len(a.rows) else 0
+                k = j + dy
+                rb = b.rows[k] if 0 <= k < len(b.rows) else 0
+                total += bin((ra << 1) ^ (rb << dx)).count("1")
+            best = total if best is None else min(best, total)
+    return best
+
+
+def _shape_groups(items, with_turned=False):
+    """Lists of identical parts facing the same way (by their traced outline). With
+    with_turned, (same, turned) list pairs: the same part turned by 180 degrees."""
+    groups = {}
+    for it in items:
+        area = sum(bin(m).count("1") for m in it.raster.rows)
+        key = (round(it.width), round(it.depth), round(area / 40.0))
+        groups.setdefault(key, []).append(it)
+    out = []
+    for group in groups.values():
+        ref = group[0].raster
+        ref_flipped = ref.flipped()
+        area = max(sum(bin(m).count("1") for m in ref.rows), 1)
+        same, turned, other = [], [], []
+        for it in group:
+            as_is, flipped = _difference(ref, it.raster), _difference(ref_flipped, it.raster)
+            if min(as_is, flipped) > 0.05 * area:
+                other.append(it)             # not the same shape after all
+            elif as_is <= flipped:
+                same.append(it)
+            else:
+                turned.append(it)
+        if with_turned:
+            out.append((same, turned))
+        else:
+            out += [g for g in (same, turned) if g]
+        out += [[it] for it in other] if not with_turned else []
+    return out
+
+
+def _pair_units(items, d):
+    """Group identical parts in pairs that interlock (one turned 180 degrees from the
+    other) when the pair takes clearly less room than the two parts apart."""
+    units, used = [], set()
+    for same, turned in _shape_groups(items, with_turned=True):
+        if len(same) < len(turned):
+            same, turned = turned, same
+        if not same:
+            continue
+        a = same[0].raster
+        pairs = [(p, q, False) for p, q in zip(same, turned)]
+        if len(pairs) < len(same) and all(i.can_flip for i in same):
+            # Pair the rest among themselves, turning one of each pair.
+            rest = same[len(pairs):]
+            pairs += [(p, q, True) for p, q in zip(rest[0::2], rest[1::2])]
+        options = {}
+        for p, q, flip in pairs:
+            if flip not in options:
+                other = a.flipped() if flip else turned[0].raster
+                options[flip] = (other, _best_pair(a, other, d))
+            other, found = options[flip]
+            if not found:
+                continue
+            area_pair, dx, dy = found
+            separate = ((a.width + d) * (len(a.rows) + d)
+                        + (other.width + d) * (len(other.rows) + d))
+            if area_pair > 0.92 * separate:
+                continue
+            ox, oy = -min(0, dx), -min(0, dy)
+            union = _union_raster([(a, ox, oy), (other, ox + dx, oy + dy)])
+            used.add(id(p))
+            used.add(id(q))
+            units.append(_Unit([(p, ox, oy, False, a),
+                                (q, ox + dx, oy + dy, flip, other)], union))
+    return units + _singles([i for i in items if id(i) not in used])
+
+
+def _layout_dense(items, bed, gap, margin):
+    """Pack parts as tightly as possible (bottom-left fill, several part orders), for a
+    plate where the height-ordered layout leaves parts over. Returns the rejected items,
+    or None when the bed has exclusion areas or is not a rectangle."""
+    res = RASTER
+    d = int(math.ceil(gap / res - 1e-9))
+    cols = int((bed.x1 - bed.x0 - 2 * margin) / res)
+    nrows = int((bed.y1 - bed.y0 - 2 * margin) / res)
+    rnd = random.Random(7)
+    start = time.time()
+    best = None
+    unit_sets = [_chain_units(items, d, cols, nrows), _pair_units(items, d), _singles(items)]
+    unit_sets = [u for k, u in enumerate(unit_sets)
+                 if len(u) < len(items) or k == len(unit_sets) - 1]
+
+    def left_over(rejected):
+        return sum(len(u.members) for u in rejected)
+
+    for k in range(DENSE_TRIES):
+        units = unit_sets[k % len(unit_sets)]
+        if k < len(unit_sets):
+            order = sorted(units, key=lambda u: (-(u.width * u.depth), u.index))
+        else:
+            noise = {id(u): rnd.random() for u in units}
+            order = sorted(units, key=lambda u: -(u.width * u.depth)
+                           * (0.7 + 0.6 * noise[id(u)]))
+        placed, rejected = _bottom_left(order, cols, nrows, d)
+        if best is None or left_over(rejected) < left_over(best[2]):
+            best = (units, placed, rejected)
+        if not rejected or time.time() - start > DENSE_SECONDS:
+            break
+    units, placed, rejected_units = best
+    rejected = [m[0] for u in rejected_units for m in u.members]
+    done = []
+    for u in units:
+        if id(u) not in placed:
+            continue
+        gx, gy, flip, _r = placed[id(u)]
+        for it, ox, oy, mflip, raster in u.members:
+            # A single part may be turned by the packing; in a pair, the member that was
+            # turned to interlock is.
+            it.flipped = flip if getattr(u, "single", None) is not None else mflip
+            it.x = bed.x0 + margin + (gx + ox) * res
+            it.y = bed.y0 + margin + (gy + oy) * res
+            it.dense = True
+            done.append(it)
+    # Center the packed block on the bed.
+    if done:
+        box = (min(i.x for i in done), min(i.y for i in done),
+               max(i.x + i.width for i in done), max(i.y + i.depth for i in done))
+        dx = (bed.x0 + bed.x1) / 2.0 - (box[0] + box[2]) / 2.0
+        dy = (bed.y0 + bed.y1) / 2.0 - (box[1] + box[3]) / 2.0
+        for it in done:
+            it.x += dx
+            it.y += dy
+        if not all(bed.contains_rect(i.x, i.y, i.x + i.width, i.y + i.depth, margin)
+                   for i in done):
+            for it in done:
+                it.x -= dx
+                it.y -= dy
+    if not all(bed.contains_rect(i.x, i.y, i.x + i.width, i.y + i.depth, margin)
+               for i in done):
+        return None     # exclusion areas or a round bed
+    return rejected
+
+
+def _with_dense(layout_nested, items, bed, gap, margin):
+    """The height-ordered nested layout; when it leaves parts over, dense packing if it
+    fits more."""
+    rejected = layout_nested(items, bed, gap, margin)
+    if not rejected:
+        for it in items:
+            it.dense = False
+        return rejected
+    saved = {id(i): (i.x, i.y, i.flipped) for i in items}
+    dense = _layout_dense(items, bed, gap, margin)
+    if dense is not None and len(dense) < len(rejected):
+        return dense
+    for it in items:
+        it.x, it.y, it.flipped = saved[id(it)]
+        it.dense = False
+    return rejected
+
+
+def _row_hits(occ, placed, shift, dy):
+    return any(occ.hits(r.rows, gx + shift, gy + dy) for _, _, r, gx, gy in placed)
+
+
+def _nesting(items):
+    return bool(items) and all(getattr(i, "raster", None) is not None for i in items)
+
+
 def layout_compact(items, bed, gap, margin):
     """Place items from the center out, tallest first.
 
@@ -450,6 +1167,8 @@ def layout_compact(items, bed, gap, margin):
     tallest item, as long as the cluster still fits the bed. The cluster is then centered
     on the bed. Returns the items that did not fit.
     """
+    if _nesting(items):
+        return _with_dense(_layout_compact_nested, items, bed, gap, margin)
     order = sorted(items, key=lambda i: (i.outer, -i.height, -(i.width * i.depth), i.index))
     room_w = bed.x1 - bed.x0 - 2 * margin
     room_d = bed.y1 - bed.y0 - 2 * margin
@@ -580,6 +1299,8 @@ def layout_rows(items, bed, gap, margin):
     while the nozzle prints along a row. Each row has its tallest item in the middle.
     Returns the items that did not fit.
     """
+    if _nesting(items):
+        return _with_dense(_layout_rows_nested, items, bed, gap, margin)
     room_w = bed.x1 - bed.x0 - 2 * margin
     room_d = bed.y1 - bed.y0 - 2 * margin
     order = sorted(items, key=lambda i: (i.outer, -i.height, i.index))
@@ -635,6 +1356,8 @@ def layout_grid(items, bed, gap, margin):
     usable_d = bed.y1 - bed.y0 - 2 * margin + gap
     cols = max(int((usable_w + EPS) // cell_w), 0)
     rows = max(int((usable_d + EPS) // cell_d), 0)
+    for it in items:
+        it.flipped = False
     if cols == 0 or rows == 0:
         return list(items)
     # Use the smallest grid with room for every item, close to square.
@@ -1573,6 +2296,8 @@ class MeshLibrary:
                     current["vertices"] = verts
                     verts = None
                 elif tag == "triangle":
+                    if current is not None and el.get("paint_supports"):
+                        current["painted"] = True
                     if current is not None:
                         current["triangles"].append(
                             (int(el.get("v1")), int(el.get("v2")), int(el.get("v3"))))
@@ -1611,6 +2336,16 @@ class MeshLibrary:
                 continue
             out.extend(self.points(cpath, cid, compose(ctrans, transform), depth + 1))
         return out
+
+    def painted_supports(self, path, object_id, depth=0):
+        """Whether any mesh of the object has painted supports."""
+        if depth > 10:
+            return False
+        obj = self._object(path, object_id)
+        if obj.get("painted"):
+            return True
+        return any(self.painted_supports(cpath, cid, depth + 1)
+                   for cid, cpath, _t in obj["components"])
 
     def triangles(self, path, object_id, transform, depth=0, parts=None):
         """Every triangle of the object as three world-coordinate vertices."""
@@ -1701,9 +2436,11 @@ def read_object_info(settings_xml):
         return info
     for obj in ET.fromstring(settings_xml).findall("object"):
         config = {m.get("key"): m.get("value") for m in obj.findall("metadata")}
-        parts = [p.get("subtype", "normal_part") == "normal_part" for p in obj.findall("part")]
+        subtypes = [p.get("subtype", "normal_part") for p in obj.findall("part")]
+        parts = [t == "normal_part" for t in subtypes]
         info[obj.get("id")] = {"name": config.get("name") or "", "parts": parts or None,
-                               "config": config}
+                               "config": config,
+                               "enforcer": "support_enforcer" in subtypes}
     return info
 
 
@@ -1765,6 +2502,42 @@ class Project:
                     if it.bbox is None:
                         raise ArrangeError("Object %s has no geometry." % object_id)
         self._to_plate_coordinates()
+
+    def _prepare_parts(self, items, settings):
+        """Support room, footprints for nesting and half turns for the parts to arrange."""
+        nest = bool(settings.get("nest", True))
+        flip = bool(settings.get("flip_180", False))
+        cache = {}
+        with zipfile.ZipFile(self.path) as zf:
+            lib = MeshLibrary(zf)
+            for it in items:
+                object_id, path, _t = self.build[it.index]
+                path = path or "/" + MODEL_PATH
+                info = self.info.get(object_id) or {}
+                painted = info.get("enforcer") or lib.painted_supports(path, object_id)
+                it.inflation = support_inflation(self.config, info.get("config") or {},
+                                                 painted)
+                it.can_flip = flip
+                if not nest:
+                    it.raster = None
+                    continue
+                linear = tuple(tuple(round(v, 9) for v in row) for row in it.transform[:3])
+                key = (path, object_id, linear)
+                if key not in cache:
+                    local = [list(row) for row in it.transform[:3]] + [[0.0, 0.0, 0.0]]
+                    tris = lib.triangles(path, object_id, local, parts=self._parts(object_id))
+                    if not tris:
+                        cache[key] = None
+                    else:
+                        xs = [v[0] for t in tris for v in t]
+                        ys = [v[1] for t in tris for v in t]
+                        x0, y0 = min(xs), min(ys)
+                        cache[key] = Raster.from_triangles(tris, x0, y0, max(xs) - x0,
+                                                           max(ys) - y0)
+                it.raster = cache[key]
+        if nest and any(it.raster is None for it in items):
+            for it in items:       # mix of parts with and without a mesh: use boxes
+                it.raster = None
 
     def _parts(self, object_id):
         return (self.info.get(object_id) or {}).get("parts")
@@ -1963,7 +2736,7 @@ class Project:
                     p = plate_of_point(pivot[0], pivot[1], cols, self.bed)
                     it.plate = p if p is not None and p < self.plate_count else 0
                 skip = only_plate is not None and it.plate != only_plate
-                angle = 0.0 if skip else y_align_angle(hull)
+                angle = 0.0 if skip else quarter_turn_to_y(hull)
                 if angle:
                     it.transform = rotate_z(it.transform, angle, pivot)
                     it.rotated = angle
@@ -1992,6 +2765,7 @@ class Project:
         mode = settings.get("plates")
         target = int(settings.get("plate_index", 0))
         candidates = [it for it in self.items if mode != "current" or it.plate == target]
+        self._prepare_parts(candidates, settings)
         plate_cost = None
         if settings.get("tops_outside", True) or (
                 mode == "regroup" and settings.get("tops_company", True)):
@@ -2034,6 +2808,11 @@ class Project:
             # Both boxes are relative to a plate; add each plate's world origin.
             ox, oy = plate_origin(it.plate, cols, self.bed)
             m = [row[:] for row in it.transform]
+            if it.flipped:
+                # Half a turn about the center of the box, which stays where it is.
+                pivot = ((it.bbox[0] + it.bbox[3]) / 2.0 + it.old_origin[0],
+                         (it.bbox[1] + it.bbox[4]) / 2.0 + it.old_origin[1])
+                m = rotate_z(m, math.pi, pivot)
             m[3][0] += (it.x + ox) - (it.bbox[0] + it.old_origin[0])
             m[3][1] += (it.y + oy) - (it.bbox[1] + it.old_origin[1])
             new_transform[it.index] = format_transform(m)
@@ -2140,6 +2919,8 @@ def arrange_file(in_path, out_path, settings, bboxes=None):
         "layer_heights": len(project.profiles),
         "estimate": project.estimate(),
         "rotated": sum(1 for it in project.items if it.rotated),
+        "flipped": sum(1 for it in project.items if it.flipped),
+        "dense": sorted(set(it.plate + 1 for it in project.items if it.moved and it.dense)),
         "bed": [bed.x0, bed.y0, bed.x1, bed.y1],
         "changed": sorted(p + 1 for p in project.changed_plates),
         "layout": [
@@ -2200,14 +2981,16 @@ select { min-width: 90px; }
 <h2>Arrange by Height</h2>
 <fieldset><legend>Spacing</legend>
   <label><input type="radio" name="spacing" value="auto"> Auto</label>
-  <div class="note">By layer: brim width on each side (and a per-object skirt), at least
-    2 mm. By object: extruder clearance radius.</div>
+  <div class="note">By layer: 2 mm, 12 mm with normal supports, 24 mm with tree supports,
+    as OrcaSlicer's arrange (manual supports count only when painted or enforced), plus a
+    per-object skirt. By object: extruder clearance radius.</div>
   <label><input type="radio" name="spacing" value="manual"> Manual
     <input type="number" id="gap" min="0" step="0.5"> mm</label>
 </fieldset>
 <fieldset><legend>Edge Margin</legend>
   <label><input type="radio" name="edge" value="auto"> Auto</label>
-  <div class="note">Skirt, brim and 1 mm (5 mm by object), as OrcaSlicer's arrange.</div>
+  <div class="note">Skirt, brim and 1 mm (5 mm by object). OrcaSlicer's arrange leaves out
+    the brim; a part that nearly fills the bed gets the margin back.</div>
   <label><input type="radio" name="edge" value="manual"> Manual
     <input type="number" id="edge" min="0" step="0.5"> mm</label>
   <div class="note">From the bed edge to the objects.</div>
@@ -2220,6 +3003,13 @@ select { min-width: 90px; }
     the bed moves less.</div>
   <label><input type="radio" name="layout" value="grid"> Grid</label>
   <div class="note">Equal cells, tallest objects in the center cells. Best for similar parts.</div>
+  <label><input type="checkbox" id="nest"> Nest by outline</label>
+  <div class="note">Packs parts by their outline seen from above, so a narrow part fits
+    beside the wide end of another and L shapes stack into each other. When a plate does
+    not fit this way, packs it as tightly as possible instead.</div>
+  <label><input type="checkbox" id="flip"> Allow 180&deg; turns</label>
+  <div class="note">Turns parts by half a turn when that packs better. Infill lines keep
+    their directions, so strength does not change.</div>
 </fieldset>
 <fieldset><legend>Plates</legend>
   <label><input type="radio" name="plates" value="current"> Current plate only</label>
@@ -2242,7 +3032,7 @@ select { min-width: 90px; }
 <fieldset><legend>Align to Y Axis</legend>
   <select id="align"><option value="auto">Auto</option><option value="on">On</option>
     <option value="off">Off</option></select>
-  <div class="note flat">Turns long objects so their long side runs along Y.
+  <div class="note flat">Turns long objects a quarter turn so their long side runs along Y.
     Auto: on for bedslinger printers (printer structure i3).
     <span id="printer"></span></div>
 </fieldset>
@@ -2324,6 +3114,8 @@ function applyState(st) {
   ['tops_company', 'tops_outside'].forEach(function (id) {
     if (s[id] !== undefined) document.getElementById(id).checked = !!s[id];
   });
+  if (s.nest !== undefined) document.getElementById('nest').checked = !!s.nest;
+  if (s.flip_180 !== undefined) document.getElementById('flip').checked = !!s.flip_180;
   if (s.smooth_keep_min !== undefined) {
     document.getElementById('keep_min').checked = !!s.smooth_keep_min;
   }
@@ -2416,7 +3208,9 @@ function settings() {
     smooth_keep_min: document.getElementById('keep_min').checked,
     share_layers: document.getElementById('share').checked,
     tops_company: document.getElementById('tops_company').checked,
-    tops_outside: document.getElementById('tops_outside').checked
+    tops_outside: document.getElementById('tops_outside').checked,
+    nest: document.getElementById('nest').checked,
+    flip_180: document.getElementById('flip').checked
   };
 }
 document.getElementById('out').addEventListener('input', function () { outEdited = true; });
@@ -2456,6 +3250,7 @@ document.getElementById('radius').value = 5;
 document.getElementById('share').checked = true;
 document.getElementById('tops_company').checked = true;
 document.getElementById('tops_outside').checked = true;
+document.getElementById('nest').checked = true;
 updateLayerControls();
 orca.postMessage({type: 'ready'});
 </script></body></html>
@@ -2527,6 +3322,8 @@ def _clean_settings(raw, saved):
         "share_layers": bool(raw.get("share_layers", True)),
         "tops_company": bool(raw.get("tops_company", True)),
         "tops_outside": bool(raw.get("tops_outside", True)),
+        "nest": bool(raw.get("nest", True)),
+        "flip_180": bool(raw.get("flip_180", False)),
     }
 
 
@@ -2604,6 +3401,12 @@ def run_live(raw_settings, out_path, saved):
                                    _count(summary["plates"], "plate"))
     if summary["aligned"]:
         text += " Turned %s to the Y axis." % _count(summary["rotated"], "object")
+    if summary.get("flipped"):
+        text += " Turned %s by 180 degrees." % _count(summary["flipped"], "object")
+    if summary.get("dense"):
+        text += (" Packed plate%s %s as tightly as possible: the tallest-in-the-middle layout "
+                 "did not fit." % ("s" if len(summary["dense"]) > 1 else "",
+                                   ", ".join(str(p) for p in summary["dense"])))
     if summary["layer_heights"]:
         text += " Set layer heights for %s." % _count(summary["layer_heights"], "object")
     text += "\n" + estimate_text(summary["estimate"])
@@ -2819,6 +3622,10 @@ def main(argv=None):
     parser.add_argument("--keep-min", action="store_true", help="smooth: keep min")
     parser.add_argument("--each-separately", action="store_true",
                         help="give each object its own layer heights")
+    parser.add_argument("--no-nest", action="store_true",
+                        help="pack by bounding boxes, not outlines")
+    parser.add_argument("--flip-180", action="store_true",
+                        help="allow half turns when they pack better")
     parser.add_argument("--no-tops-company", action="store_true",
                         help="regroup: do not move parts to keep small tops company")
     parser.add_argument("--no-large-tops-outside", action="store_true",
@@ -2845,7 +3652,8 @@ def main(argv=None):
                 "smooth": args.smooth is not None, "smooth_radius": args.smooth or 5,
                 "smooth_keep_min": args.keep_min, "share_layers": not args.each_separately,
                 "tops_company": not args.no_tops_company,
-                "tops_outside": not args.no_large_tops_outside}
+                "tops_outside": not args.no_large_tops_outside,
+                "nest": not args.no_nest, "flip_180": args.flip_180}
     try:
         summary = arrange_file(args.input, out, settings)
     except ArrangeError as err:

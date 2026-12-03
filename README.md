@@ -84,13 +84,31 @@ the last plugin tab.
 
 | Setting | Gap between objects |
 |---|---|
-| Auto, print sequence By layer | brim width + brim-object gap on each side, at least 2 mm |
+| Auto, print sequence By layer | 2 mm; 12 mm with normal supports; 24 mm with tree supports on the plate |
 | Auto, print sequence By object | extruder clearance radius (4 mm when every object is lower than the nozzle height) |
 | Manual | the value entered, in mm |
 
-These are the same rules OrcaSlicer's own Auto Arrange uses. A plate with its own print
-sequence uses that print sequence. With **Skirt type: Per object**, the skirt also fits
-between objects.
+These are the same rules OrcaSlicer's own Auto Arrange uses: brims may overlap, so they
+do not add to the gap. Supports of type "manual" only count for a part with painted supports
+or a support enforcer, since without them none are printed (OrcaSlicer counts them anyway).
+A plate with its own print sequence uses that print sequence. With **Skirt type: Per
+object**, the skirt also fits between objects.
+
+### Nesting
+
+**Nest by outline** (on by default) packs parts by their outline seen from above, not their
+bounding box, so a narrow part fits beside the wide end of another and L shapes stack into
+each other's corner. When the tallest-in-the-middle layout leaves parts over on a plate, the
+plate is packed as tightly as possible instead (the result says which plates):
+
+- identical parts facing the same way are stacked into chains, each nested into the corner
+  of the one before (key levers, brackets);
+- identical parts facing opposite ways are paired so they interlock;
+- the parts and groups go into the lowest free spot, then the leftmost, trying several
+  orders for a few seconds.
+
+**Allow 180° turns** (off by default) lets the packing turn a part by half a turn. Infill
+lines keep their directions, so strength does not change.
 
 ### Edge Margin
 
@@ -127,9 +145,11 @@ one of them to a plate with a part of similar height, or regroup.
 | Off | keep each object's rotation |
 
 On a bedslinger the bed moves in Y. A part whose long side runs along Y is pushed along its
-length, so it is less likely to wobble or come loose. Each object is turned about its own
-vertical axis by the same rule OrcaSlicer uses: the long axis of its outline seen from above.
-Objects that are close to square (axis ratio above 0.66) are not turned.
+length, so it is less likely to wobble or come loose. An object is turned a quarter turn
+about its own vertical axis when its depth is less than 0.81 of its width (OrcaSlicer's
+0.66 axis ratio). Unlike OrcaSlicer, which turns by the long axis of the outline and can
+leave an L shape or a part with a slanted end at an odd angle, only quarter turns are used,
+so parts keep their straight edges and pack well.
 
 Align to Y axis reads the object geometry from the project file, so it takes longer on
 projects with large meshes.
@@ -216,9 +236,9 @@ large meshes. Inside OrcaSlicer it uses the sizes from the open model.
 
 ## Limits
 
-- Objects are placed by their bounding box, not their outline. Apart from Align to Y axis,
-  they are not rotated. Round or L-shaped parts use more space than with OrcaSlicer's own
-  arrange.
+- Apart from Align to Y axis (quarter turns) and Allow 180° turns, parts are not rotated:
+  parts at odd angles keep their angle. Very dense plates can still need tighter Spacing and
+  Edge Margin than Auto, as packed by hand.
 - The prime tower is not considered. On multi-material plates, check that no object
   overlaps the prime tower, or move the tower.
 - With print sequence By object, OrcaSlicer checks the gantry clearance. If more than one

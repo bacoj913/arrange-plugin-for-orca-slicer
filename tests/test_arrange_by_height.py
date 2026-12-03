@@ -75,6 +75,17 @@ def make_project(path, objects, config=None, plates=None, extra_files=None, part
             components = '<component p:path="/%s" objectid="%d" transform="%s"/>'
             name = "3D/Objects/object_%d.model" % (i + 1)
             comp = components % (name, mesh_id, translate(-w / 2, -d / 2, 0))
+            if shape in ("L", "key"):
+                # Two boxes as two parts: an L (arm 15 mm), or a key (24 mm head, 10 mm shank).
+                if shape == "L":
+                    a, b = (w, 15, 0, 0), (15, d, 0, 0)
+                else:
+                    a, b = (10, d, 0, 0), (w, 30, 0, d - 30)
+                sub_objects = ('<object id="1" type="model">%s</object>' % box_mesh(a[0], a[1], h)
+                               + '<object id="2" type="model">%s</object>'
+                               % box_mesh(b[0], b[1], h))
+                comp = (components % (name, 1, translate(-w / 2 + a[2], -d / 2 + a[3], 0))
+                        + components % (name, 2, translate(-w / 2 + b[2], -d / 2 + b[3], 0)))
             if shape == "modifier":
                 # A large modifier box next to the part.
                 sub_objects += '<object id="2" type="model">%s</object>' % box_mesh(80, 80, 5)
@@ -247,11 +258,29 @@ class LayoutTest(Base):
         self.assert_valid(project, 40)
 
     def test_auto_spacing_by_layer_brim(self):
+        # As OrcaSlicer: brims may overlap, so the gap is 2 mm; the brim stays on the bed.
         objects = [(20, 20, 30, [translate(20, 20)]), (20, 20, 10, [translate(60, 20)])]
         _, project, _ = self.run_arrange(objects, config={"brim_type": "outer_only"})
-        self.assert_valid(project, 10.2)
+        self.assert_valid(project, 2.0)
         for it in project.items:
             self.assertGreaterEqual(it.bbox[0], 5.1 - 1e-6)
+
+    def test_auto_spacing_supports(self):
+        objects = [(20, 20, 30, [translate(20, 20)]), (20, 20, 10, [translate(60, 20)])]
+        _, project, _ = self.run_arrange(objects, config={"enable_support": "1",
+                                                          "support_type": "normal(auto)"})
+        self.assert_valid(project, 12.0)
+        _, project, _ = self.run_arrange(objects, config={"enable_support": "1",
+                                                          "support_type": "tree(auto)"})
+        self.assert_valid(project, 24.0)
+        # Manual supports with nothing painted or enforced do not print.
+        _, project, _ = self.run_arrange(objects, config={"enable_support": "1",
+                                                          "support_type": "tree(manual)"})
+        self.assert_valid(project, 2.0)
+        self.assertEqual(abh.support_inflation({"enable_support": "1",
+                                                "support_type": "tree(manual)"}, {}, True), 12.0)
+        self.assertEqual(abh.support_inflation({"enable_support": "1"},
+                                               {"enable_support": "0"}, False), 1.0)
 
     def test_plate_print_sequence_override(self):
         make_project(self.src, [(20, 20, 30, [translate(20, 20)]),
@@ -408,6 +437,16 @@ class AlignTest(Base):
         summary, project, _ = self.run_arrange(self.long_parts(), {"align_y": "off"},
                                                config={"printer_structure": "i3"})
         self.assertEqual(summary["rotated"], 0)
+
+    def test_quarter_turns_only(self):
+        self.assertAlmostEqual(abh.quarter_turn_to_y([(0, 0), (40, 0), (40, 10), (0, 10)]),
+                               math.pi / 2)
+        self.assertEqual(abh.quarter_turn_to_y([(0, 0), (10, 0), (10, 40), (0, 40)]), 0.0)
+        self.assertEqual(abh.quarter_turn_to_y([(0, 0), (22, 0), (22, 20), (0, 20)]), 0.0)
+        # An L along Y is left as it is (OrcaSlicer's rule would tilt it).
+        l_shape = [(0, 0), (56, 0), (56, 15), (15, 120), (0, 120)]
+        self.assertNotEqual(abh.y_align_angle(l_shape), 0.0)
+        self.assertEqual(abh.quarter_turn_to_y(l_shape), 0.0)
 
     def test_already_aligned_not_turned(self):
         objects = [(12, 60, 5, [translate(40, 40)]), (60, 12, 5, [rot_z90(100, 100)])]
@@ -954,6 +993,105 @@ class SizeCheckTest(Base):
         with self.assertRaises(abh.ArrangeError) as err:
             abh.arrange_file(self.src, self.out, dict(abh.DEFAULT_SETTINGS, plates="keep"))
         self.assertIn("room its skirt needs", str(err.exception))
+
+
+def world_rasters(project, path):
+    """Footprints of the written parts at their final places (for overlap checks)."""
+    out = []
+    with zipfile.ZipFile(path) as zf:
+        lib = abh.MeshLibrary(zf)
+        for it, (oid, p, _t) in zip(project.items, project.build):
+            tris = lib.triangles(p or "/" + abh.MODEL_PATH, oid, it.transform)
+            r = abh.Raster.from_triangles(tris, 0.0, 0.0, 300.0, 300.0, 0.5)
+            out.append(r)
+    return out
+
+
+class NestTest(Base):
+    def overlap(self, rasters, gap_cells):
+        for i, a in enumerate(rasters):
+            grown, off = a.dilated(gap_cells)
+            for b in rasters[i + 1:]:
+                for j, m in enumerate(b.rows):
+                    k = j - off
+                    if 0 <= k < len(grown) and grown[k] & (m << -off):
+                        return True
+        return False
+
+    def test_raster(self):
+        tris = LayerHeightTest.mesh(self, "box", 10, 5, 3)
+        r = abh.Raster.from_triangles(tris, 45, 47.5, 10, 5, 0.5)
+        self.assertEqual((r.width, len(r.rows)), (20, 10))
+        self.assertTrue(all(m == (1 << 20) - 1 for m in r.rows))
+        f = abh.Raster([0b0011, 0b0001], 4).flipped()
+        self.assertEqual(f.rows, [0b1000, 0b1100])
+        rows, off = abh.Raster([0b1], 1).dilated(1)
+        self.assertEqual((rows, off), ([0b111, 0b111, 0b111], -1))
+
+    def test_l_shapes_share_a_plate(self):
+        objects = [(60, 60, 5 + i, [translate(50, 50)], "L") for i in range(2)]
+        cfg = {"printable_area": ["0x0", "100x0", "100x100", "0x100"]}
+        summary, project, _ = self.run_arrange(objects, {"nest": False}, config=cfg)
+        self.assertEqual(summary["plates"], 2)
+        summary, project, _ = self.run_arrange(objects, {"nest": True}, config=cfg)
+        self.assertEqual(summary["plates"], 1)
+        self.assertFalse(self.overlap(world_rasters(project, self.out), 3))
+
+    def test_keys_flip(self):
+        objects = [(24, 120, 18, [translate(20 + 26 * i, 70)], "key") for i in range(6)]
+        # 6 alternating keys need 112 mm; the same way round, 4 fit in 114 mm.
+        cfg = {"printable_area": ["0x0", "116x0", "116x200", "0x200"]}
+        plain, _, _ = self.run_arrange(objects, {"nest": True, "layout": "rows"}, config=cfg)
+        flip, project, _ = self.run_arrange(objects, {"nest": True, "layout": "rows",
+                                                      "flip_180": True}, config=cfg)
+        self.assertGreater(flip["flipped"], 0)
+        self.assertLess(flip["plates"], plain["plates"])
+        self.assertFalse(self.overlap(world_rasters(project, self.out), 3))
+        _, project, _ = self.run_arrange(objects, {"nest": True, "flip_180": True}, config=cfg)
+        self.assertFalse(self.overlap(world_rasters(project, self.out), 3))
+
+
+class DenseTest(Base):
+    def l_raster(self, flipped=False):
+        # 60 x 60 mm L, arms 15 mm, on a 1 mm grid.
+        rows = [(1 << 60) - 1 if j < 15 else (1 << 15) - 1 for j in range(60)]
+        r = abh.Raster(rows, 60)
+        return r.flipped() if flipped else r
+
+    def test_best_pair_interlocks(self):
+        a = self.l_raster()
+        area, dx, dy = abh._best_pair(a, a.flipped(), 2)
+        self.assertLess(area, 2 * 62 * 62 * 0.92)
+        self.assertGreater(abs(dx) + abs(dy), 0)
+
+    def test_shape_groups(self):
+        class Part:
+            def __init__(self, raster, index):
+                self.raster, self.index, self.can_flip = raster, index, False
+                self.width, self.depth = raster.width * 0.5, len(raster.rows) * 0.5
+        parts = [Part(self.l_raster(), 0), Part(self.l_raster(True), 1),
+                 Part(self.l_raster(), 2), Part(abh.Raster([1] * 3, 1), 3)]
+        groups = abh._shape_groups(parts, with_turned=True)
+        sizes = sorted((len(a), len(b)) for a, b in groups)
+        self.assertIn((2, 1), sizes)
+
+    def test_chain_of_ls(self):
+        # Four L's facing the same way: by box one fits on a 100 mm plate, nested two.
+        objects = [(60, 60, 5 + i, [translate(50, 50)], "L") for i in range(4)]
+        cfg = {"printable_area": ["0x0", "100x0", "100x100", "0x100"]}
+        summary, project, _ = self.run_arrange(objects, {"nest": False}, config=cfg)
+        self.assertEqual(summary["plates"], 4)
+        summary, project, _ = self.run_arrange(objects, {"nest": True}, config=cfg)
+        self.assertEqual(summary["plates"], 2)
+        self.assertFalse(NestTest.overlap(self, world_rasters(project, self.out), 3))
+
+    def test_dense_reported(self):
+        objects = [(60, 60, 5 + i, [translate(50, 50)], "L") for i in range(4)]
+        cfg = {"printable_area": ["0x0", "130x0", "130x130", "0x130"]}
+        summary, _, _ = self.run_arrange(objects, {"nest": True, "layout": "rows"},
+                                         config=cfg)
+        if summary["dense"]:
+            self.assertEqual(summary["dense"], [1])
 
 
 class FakeOrca:
